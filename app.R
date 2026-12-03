@@ -14,8 +14,14 @@
 # 3. Launch the app - it imports DC.xlsx automatically at startup
 #    (only if the file changed since the last import)
 # 4. (Optional) "Refresh from DC.xlsx" in Version History if the
-#    master sheet changes while the app is already runningrack
-# 5. Republish the app so the hosted version gets the new data
+#    master sheet changes while the app is already running
+#    (needs the DC_REFRESH_PASSWORD password - see below)
+# 5. Published site: it reads the workbook straight from SharePoint,
+#    so republishing is only needed when the CODE changes
+#
+# Secrets (never written in this file): entra.env holds the Microsoft
+# sign-in settings, DC_REFRESH_PASSWORD and (optionally) CARTO_API_KEY.
+# See README.md > "Secrets".
 #
 # If the master file is ever renamed on SharePoint, recreate the link
 # in Terminal:
@@ -51,10 +57,11 @@
 #
 # Contact DC Operators: "Open in Outlook" opens the draft in Outlook
 # on the web by default, which works for everyone with Microsoft 365.
-# Under the button, each person can switch to "Desktop app" (their
-# computer's default mail app, via mailto:). The choice is remembered
-# in that person's browser. A web page cannot check which mail app a
-# computer uses, so this is a choice, not an automatic check.
+# The Outlook app is not used: on a Mac there is no supported way for a
+# web page to open a pre-filled draft in it. mailto: goes to the default
+# mail app (Apple Mail unless changed in Mail's own settings), and
+# Outlook's ms-outlook://compose link opens the app but shows "Unknown
+# host in URL" with no draft (tested Nov 2026).
 # ============================================================
 
 # ---------- Packages ----------
@@ -80,7 +87,9 @@ source("auth.R")
 # in RStudio gets stuck on the sign-in screen. To skip sign-in on THIS Mac,
 # run this once in the RStudio console before clicking "Run App":
 #
+#
 #   Sys.setenv(DC_DEV_SKIP_SIGNIN = "1")
+#
 #
 # Two safety locks keep this from ever opening the published site:
 #   1. the variable is set only in your own R session (it is not a file,
@@ -88,7 +97,9 @@ source("auth.R")
 #   2. even if it were set, the skip only happens when the browser is
 #      on localhost / 127.0.0.1. Anywhere else, sign-in is required.
 # To turn it off again: Sys.unsetenv("DC_DEV_SKIP_SIGNIN") or restart R.
-DEV_SKIP_SIGNIN <- identical(Sys.getenv("DC_DEV_SKIP_SIGNIN"), "1")
+# A third lock: the skip is ignored outright on shinyapps.io, whatever is set.
+DEV_SKIP_SIGNIN <- identical(Sys.getenv("DC_DEV_SKIP_SIGNIN"), "1") &&
+  !identical(Sys.getenv("R_CONFIG_ACTIVE"), "shinyapps")
 if (DEV_SKIP_SIGNIN) cat("DEV MODE: Microsoft sign-in is skipped for localhost only.\n")
 
 # ---------- File locations & settings ----------
@@ -123,7 +134,20 @@ SP_SYNC <- all(nzchar(c(ENTRA$tenant, ENTRA$client_id, ENTRA$secret))) &&
 # Bump this whenever the import/parsing logic changes. It is part of the
 # import signature, so the next launch re-imports DC.xlsx even if the file
 # itself has not changed.
-IMPORT_SCHEMA_VERSION <- "3"
+# Bumped so the next start re-imports once with the current rules
+# ("6": empty sheet rows - no operator, no location - are skipped).
+IMPORT_SCHEMA_VERSION <- "6"
+
+# Largest master workbook the app will try to read. The real file is well
+# under 1 MB; anything near this size is the wrong file.
+MAX_MASTER_MB <- 25
+
+# Automatic imports (app start, SharePoint sync) refuse a workbook that would
+# drop more than half of the sites: that is almost always a half-saved or wrong
+# file, and importing it would blank the dashboard for everyone. The manual
+# "Refresh from DC.xlsx" button (password protected) still imports it.
+SHRINK_GUARD_MIN_SITES <- 20     # only guard once there is real data to protect
+SHRINK_GUARD_RATIO     <- 0.5
 
 ## carto map api key
 CARTO_KEY <- Sys.getenv("CARTO_API_KEY")
@@ -131,7 +155,7 @@ if (!nzchar(CARTO_KEY) && file.exists("carto_key.txt")) {
   CARTO_KEY <- trimws(readLines("carto_key.txt", n = 1, warn = FALSE))
 }
 CARTO_POSITRON_URL <- paste0(
-  "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png",
+  "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
   if (nzchar(CARTO_KEY)) paste0("?key=", CARTO_KEY) else ""
 )
 CARTO_ATTRIBUTION <- paste0(
@@ -152,7 +176,19 @@ BASEMAP_DEFAULT   <- "Map"
 BASEMAP_SATELLITE <- "Satellite"
 
 # Password required for "Refresh from DC.xlsx" and "Restore version".
-REFRESH_PASSWORD <- Sys.getenv("DC_REFRESH_PASSWORD", unset = "bytebt")
+# SECURITY: there is deliberately NO default password in the code. It comes
+# from the DC_REFRESH_PASSWORD environment variable; the easiest place to set
+# it is a line in entra.env (auth.R loads that file before this line runs):
+#     DC_REFRESH_PASSWORD=choose-something-long
+# If it is not set, refresh and restore are switched off ("fail closed")
+# instead of falling back to a password anyone could read in the source.
+REFRESH_PASSWORD <- Sys.getenv("DC_REFRESH_PASSWORD", unset = "")
+REFRESH_ENABLED  <- nzchar(REFRESH_PASSWORD)
+if (!REFRESH_ENABLED) {
+  cat("NOTE: DC_REFRESH_PASSWORD is not set, so 'Refresh from DC.xlsx' and",
+      "'Restore version' are switched off.\n")
+}
+REFRESH_MAX_TRIES <- 5L   # wrong passwords allowed per browser session
 
 # ---------- Quarter columns ----------
 # Any sheet column whose header looks like "Q3 2026" is an upcoming-capacity
@@ -452,8 +488,6 @@ parse_capacity_detail <- function(x) {
   )
 }
 
-# Kept for convenience: just the estimate
-parse_capacity_mw <- function(x) parse_capacity_detail(x)$MW_est
 
 # "$150-$180/kW" -> 165 | "$200" -> 200 | blank -> NA
 parse_price <- function(x) {
@@ -504,7 +538,69 @@ fit_points <- function(map, lat, lng) {
 # ============================================================
 
 get_con <- function() {
-  dbConnect(RSQLite::SQLite(), DB_PATH)
+  con <- dbConnect(RSQLite::SQLite(), DB_PATH)
+  # If another session is in the middle of an import or a restore, wait up to
+  # 5 seconds for it instead of failing at once with "database is locked".
+  try(suppressWarnings(dbGetQuery(con, "PRAGMA busy_timeout = 5000")), silent = TRUE)
+  con
+}
+
+# ---------- Read cache ----------
+# Every browser session used to re-read the same tables from SQLite when it
+# opened. The tables only change on an import or a restore, so the result of
+# each read is kept in memory and reused until the database file changes
+# (its size and modified-time are the "has it changed?" check). This also
+# makes the once-a-minute "did a colleague update the data?" check free.
+.db_cache <- new.env(parent = emptyenv())
+
+db_stamp <- function() {
+  fi <- file.info(DB_PATH)
+  paste(fi$size, format(as.numeric(fi$mtime), digits = 20))
+}
+
+db_cached <- function(name, loader) {
+  stamp <- db_stamp()                 # taken BEFORE reading, so a write that
+  hit <- .db_cache[[name]]            # lands mid-read is noticed next time
+  if (!is.null(hit) && identical(hit$stamp, stamp)) return(hit$value)
+  value <- loader()
+  assign(name, list(stamp = stamp, value = value), envir = .db_cache)
+  value
+}
+
+db_cache_clear <- function() rm(list = ls(.db_cache), envir = .db_cache)
+
+# Names of the per-version snapshot tables. Table names cannot be passed to
+# SQL as "?" parameters, so instead the version is forced to a plain whole
+# number here; nothing else can ever end up inside a table name.
+history_table <- function(v, pipeline = FALSE) {
+  v <- suppressWarnings(as.integer(v))
+  if (length(v) != 1 || is.na(v) || v < 1L) stop("Invalid version number.")
+  paste0(if (pipeline) "dc_pipeline_history_v" else "dc_history_v", v)
+}
+
+# Checks a workbook before it is read or allowed to replace the last good
+# copy: it must exist, have content, be a sensible size and really be an
+# .xlsx file (those are zip files, which always start with the bytes "PK").
+validate_master_file <- function(path) {
+  if (!file.exists(path)) {
+    stop("Could not find ", path, ". Make sure it is in the same folder as app.R.",
+         call. = FALSE)
+  }
+  size <- file.info(path)$size
+  if (is.na(size) || size == 0) {
+    stop(path, " is empty (0 bytes). If it lives in OneDrive, open it once so it ",
+         "finishes downloading, then try again.", call. = FALSE)
+  }
+  if (size > MAX_MASTER_MB * 1024^2) {
+    stop(path, " is ", round(size / 1024^2), " MB, larger than the ", MAX_MASTER_MB,
+         " MB limit. That does not look like the capacity workbook.", call. = FALSE)
+  }
+  magic <- readBin(path, "raw", n = 2)
+  if (!identical(magic, as.raw(c(0x50, 0x4B)))) {
+    stop(path, " is not an .xlsx workbook. It may be an old .xls file, a CSV, ",
+         "or an error page saved under the wrong name.", call. = FALSE)
+  }
+  invisible(TRUE)
 }
 
 initialize_database <- function() {
@@ -606,6 +702,40 @@ clean_master_df <- function(raw) {
   raw <- raw %>%
     mutate(across(everything(), ~ na_if(str_trim(as.character(.x)), ""))) %>%
     mutate(row_id = row_number())
+
+  # ---- Skip empty spreadsheet rows ----
+  # A row with NO operator and NO location (country, market, city) is not
+  # a site - it is an empty row in the sheet. Those are skipped.
+  #
+  # Every row WITH an operator is kept, even with no city or state: some
+  # operators only share a region (e.g. Patmos: "Mid-West") until a client
+  # is signed, and those sites must be counted and shown.
+  #
+  # row_id is set above, so "Excel row" numbers still match the sheet.
+  is_empty_row <- is.na(raw$`DC Operator`) & is.na(raw$Country) &
+    is.na(raw$Market) & is.na(raw$City)
+  other_cols <- setdiff(names(raw), c("DC Operator", "Country", "Market", "City", "row_id"))
+  has_other_text <- rowSums(!is.na(as.matrix(raw[other_cols]))) > 0
+
+  # A skipped row that still has something typed in it (e.g. a note that
+  # slipped onto its own row) is listed under Data quality check for review.
+  flags_skipped <- tibble(
+    Excel_Row = raw$row_id[is_empty_row & has_other_text] + 1L,
+    Operator = NA_character_,
+    Market = NA_character_,
+    Field = "Whole row",
+    Value_in_sheet = NA_character_,
+    Read_as = "Not imported",
+    Issue = "Row has text but no operator or location - did it belong to the row above?"
+  )
+
+  raw <- raw[!is_empty_row, , drop = FALSE]
+
+  if (nrow(raw) == 0) {
+    stop("Master file has no rows with an operator or a location. ",
+         "Check that the inventory is the first sheet of the workbook.")
+  }
+
   
   # ---- Current capacity: min / max / estimate + review flag ----
   cap <- parse_capacity_detail(raw$`Total Capacity (MW)`)
@@ -635,8 +765,10 @@ clean_master_df <- function(raw) {
       Deal_Reg = `Deal Reg`,
       Notes = Notes,
       Contacts = Contacts,
-      is_us = Country == "United States",
-      City_clean = coalesce(Market, City, paste0(Country, " (no city provided)"))
+      # FALSE (not NA) when the country is blank, so filters never see NA
+      is_us = !is.na(Country) & Country == "United States",
+      City_clean = coalesce(Market, City,
+                            paste0(coalesce(Country, "Unknown location"), " (no city provided)"))
     )
   
   flags_current <- tibble(
@@ -674,8 +806,9 @@ clean_master_df <- function(raw) {
         State = `State/Province`,
         Country = Country,
         Region = Region,
-        is_us = Country == "United States",
-        City_clean = coalesce(Market, City, paste0(Country, " (no city provided)"))
+        is_us = !is.na(Country) & Country == "United States",
+        City_clean = coalesce(Market, City,
+                              paste0(coalesce(Country, "Unknown location"), " (no city provided)"))
       )
     
     pipeline_cells <- bind_cols(pipeline_meta, raw %>% select(all_of(quarter_cols))) %>%
@@ -717,7 +850,7 @@ clean_master_df <- function(raw) {
       )
   }
   
-  flags <- bind_rows(flags_current, flags_pipeline) %>%
+  flags <- bind_rows(flags_current, flags_pipeline, flags_skipped) %>%
     arrange(Excel_Row)
   
   list(current = current, pipeline = pipeline, flags = flags, quarters = quarter_cols)
@@ -836,13 +969,14 @@ geocode_current <- function(current_df, existing_current = NULL, progress_fn = N
 # DATABASE READ FUNCTIONS
 # ============================================================
 
-load_current <- function() {
+load_current <- function() db_cached("current", function() {
   con <- get_con()
   on.exit(dbDisconnect(con), add = TRUE)
-  
+
   df <- dbReadTable(con, "dc_current") %>% as_tibble()
-  
-  if ("is_us" %in% names(df)) df$is_us <- as.logical(df$is_us) else df$is_us <- FALSE
+
+  # Always TRUE/FALSE: older data stored NA for rows with a blank country
+  df$is_us <- if ("is_us" %in% names(df)) coalesce(as.logical(df$is_us), FALSE) else FALSE
   
   defaults <- list(
     Operator = NA_character_, Market = NA_character_, Address = NA_character_,
@@ -866,7 +1000,7 @@ load_current <- function() {
   df$Capacity_MW_max <- coalesce(df$Capacity_MW_max, df$Capacity_MW_est)
   
   df
-}
+})
 
 empty_pipeline_tbl <- function() {
   tibble(
@@ -878,7 +1012,7 @@ empty_pipeline_tbl <- function() {
   )
 }
 
-load_current_pipeline <- function() {
+load_current_pipeline <- function() db_cached("pipeline", function() {
   con <- get_con()
   on.exit(dbDisconnect(con), add = TRUE)
   
@@ -896,7 +1030,7 @@ load_current_pipeline <- function() {
     df$Quarter_Date <- quarter_to_date(df$Quarter)
   }
   
-  df$is_us <- as.logical(df$is_us)
+  df$is_us <- coalesce(as.logical(df$is_us), FALSE)
   
   if (!"Latitude" %in% names(df)) df$Latitude <- NA_real_
   if (!"Longitude" %in% names(df)) df$Longitude <- NA_real_
@@ -908,16 +1042,16 @@ load_current_pipeline <- function() {
   df$MW_max <- coalesce(df$MW_max, df$MW_available)
   
   df
-}
+})
 
-list_versions <- function() {
+list_versions <- function() db_cached("versions", function() {
   con <- get_con()
   on.exit(dbDisconnect(con), add = TRUE)
-  
+
   if (!"dc_meta" %in% dbListTables(con)) return(tibble())
-  
+
   dbReadTable(con, "dc_meta") %>% arrange(desc(version)) %>% as_tibble()
-}
+})
 
 # ---------- Site activity: when each site's numbers last changed ----------
 # A "site" = Operator + Market + State + Country (rows for the same site,
@@ -1046,20 +1180,14 @@ empty_flags_tbl <- function() {
   )
 }
 
-save_import_flags <- function(flags) {
+load_import_flags <- function() db_cached("flags", function() {
   con <- get_con()
   on.exit(dbDisconnect(con), add = TRUE)
-  dbWriteTable(con, "import_flags", flags, overwrite = TRUE)
-}
 
-load_import_flags <- function() {
-  con <- get_con()
-  on.exit(dbDisconnect(con), add = TRUE)
-  
   if (!"import_flags" %in% dbListTables(con)) return(empty_flags_tbl())
-  
+
   dbReadTable(con, "import_flags") %>% as_tibble()
-}
+})
 
 # ============================================================
 # SAVE / RESTORE VERSION
@@ -1067,105 +1195,141 @@ load_import_flags <- function() {
 
 MAX_VERSIONS <- 15L
 
+# Drops the oldest snapshots beyond `keep`. Runs inside the save transaction.
 prune_history <- function(con, meta, keep = MAX_VERSIONS) {
   meta <- meta %>% arrange(desc(version))
   if (nrow(meta) <= keep) return(meta)
-  
-  drop_v <- as.integer(meta$version[(keep + 1):nrow(meta)])
-  for (v in drop_v) {
-    dbExecute(con, sprintf('DROP TABLE IF EXISTS "dc_history_v%d"', v))
-    dbExecute(con, sprintf('DROP TABLE IF EXISTS "dc_pipeline_history_v%d"', v))
+
+  for (v in meta$version[(keep + 1):nrow(meta)]) {
+    for (tbl in c(history_table(v), history_table(v, pipeline = TRUE))) {
+      if (dbExistsTable(con, tbl)) dbRemoveTable(con, tbl)
+    }
   }
   meta[seq_len(keep), ]
 }
 
-save_new_version <- function(new_current, new_pipeline, note = "Manual update") {
+# Makes new data live and records it in version history.
+#
+# Everything happens in ONE database transaction: the snapshot of the old
+# data, the new live tables, the history entry, and (for an import) the
+# data-quality list and the "this file is imported" signature. If anything
+# fails part-way - a crash, a full disk, two people importing at once - the
+# database rolls back to exactly how it was. Before, a failure in the middle
+# could leave live data that did not match the history, or history tables
+# with no entry in dc_meta.
+#
+# flags / signature: only passed by an Excel import (NULL = leave as they are).
+save_new_version <- function(new_current, new_pipeline, note = "Manual update",
+                             flags = NULL, signature = NULL) {
   con <- get_con()
   on.exit(dbDisconnect(con), add = TRUE)
-  
-  meta <- if ("dc_meta" %in% dbListTables(con)) {
-    dbReadTable(con, "dc_meta") %>% as_tibble()
-  } else {
-    tibble(version = integer(), timestamp = character(), note = character(),
-           n_rows = integer(), n_pipeline_rows = integer())
-  }
-  
-  if (!"n_pipeline_rows" %in% names(meta)) meta$n_pipeline_rows <- NA_integer_
-  
-  next_v <- if (nrow(meta) == 0) 1L else max(meta$version) + 1L
-  
-  # Snapshot whatever is currently live.
-  if ("dc_current" %in% dbListTables(con)) {
-    old_current <- dbReadTable(con, "dc_current")
-    
-    old_pipeline <- if ("dc_pipeline_current" %in% dbListTables(con)) {
-      dbReadTable(con, "dc_pipeline_current")
+
+  dbWithTransaction(con, {
+    tbls <- dbListTables(con)
+
+    meta <- if ("dc_meta" %in% tbls) {
+      dbReadTable(con, "dc_meta") %>% as_tibble()
     } else {
-      tibble()
+      tibble(version = integer(), timestamp = character(), note = character(),
+             n_rows = integer(), n_pipeline_rows = integer())
     }
-    
-    dbWriteTable(con, paste0("dc_history_v", next_v), old_current, overwrite = TRUE)
-    dbWriteTable(con, paste0("dc_pipeline_history_v", next_v), old_pipeline, overwrite = TRUE)
-    
+
+    if (!"n_pipeline_rows" %in% names(meta)) meta$n_pipeline_rows <- NA_integer_
+
+    next_v <- if (nrow(meta) == 0) 1L else as.integer(max(meta$version)) + 1L
+
+    # Snapshot whatever is currently live.
+    if ("dc_current" %in% tbls) {
+      old_current <- dbReadTable(con, "dc_current")
+
+      old_pipeline <- if ("dc_pipeline_current" %in% tbls) {
+        dbReadTable(con, "dc_pipeline_current")
+      } else {
+        empty_pipeline_tbl()
+      }
+
+      dbWriteTable(con, history_table(next_v), old_current, overwrite = TRUE)
+      dbWriteTable(con, history_table(next_v, pipeline = TRUE), old_pipeline, overwrite = TRUE)
+
+      meta <- bind_rows(
+        meta,
+        tibble(
+          version = next_v,
+          timestamp = as.character(Sys.time()),
+          note = paste0("Auto-snapshot before: ", note),
+          n_rows = nrow(old_current),
+          n_pipeline_rows = nrow(old_pipeline)
+        )
+      )
+
+      next_v <- next_v + 1L
+    }
+
+    dbWriteTable(con, "dc_current", new_current, overwrite = TRUE)
+    dbWriteTable(con, "dc_pipeline_current", new_pipeline, overwrite = TRUE)
+
+    dbWriteTable(con, history_table(next_v), new_current, overwrite = TRUE)
+    dbWriteTable(con, history_table(next_v, pipeline = TRUE), new_pipeline, overwrite = TRUE)
+
     meta <- bind_rows(
       meta,
       tibble(
         version = next_v,
         timestamp = as.character(Sys.time()),
-        note = paste0("Auto-snapshot before: ", note),
-        n_rows = nrow(old_current),
-        n_pipeline_rows = nrow(old_pipeline)
+        note = note,
+        n_rows = nrow(new_current),
+        n_pipeline_rows = nrow(new_pipeline)
       )
     )
-    
-    next_v <- next_v + 1L
-  }
-  
-  dbWriteTable(con, "dc_current", new_current, overwrite = TRUE)
-  dbWriteTable(con, "dc_pipeline_current", new_pipeline, overwrite = TRUE)
-  
-  dbWriteTable(con, paste0("dc_history_v", next_v), new_current, overwrite = TRUE)
-  dbWriteTable(con, paste0("dc_pipeline_history_v", next_v), new_pipeline, overwrite = TRUE)
-  
-  meta <- bind_rows(
-    meta,
-    tibble(
-      version = next_v,
-      timestamp = as.character(Sys.time()),
-      note = note,
-      n_rows = nrow(new_current),
-      n_pipeline_rows = nrow(new_pipeline)
-    )
-  )
-  
-  meta <- prune_history(con, meta)
-  dbWriteTable(con, "dc_meta", meta, overwrite = TRUE)
-  dbExecute(con, "VACUUM")
+
+    meta <- prune_history(con, meta)
+    dbWriteTable(con, "dc_meta", meta, overwrite = TRUE)
+
+    if (!is.null(flags)) dbWriteTable(con, "import_flags", flags, overwrite = TRUE)
+
+    if (!is.null(signature)) {
+      dbWriteTable(
+        con, "import_state",
+        tibble(signature = signature, imported_at = as.character(Sys.time())),
+        overwrite = TRUE
+      )
+    }
+  })
+
+  db_cache_clear()
+
+  # Housekeeping only: reclaims the space of pruned snapshots. It cannot run
+  # inside a transaction, and failing (e.g. someone is reading) is harmless.
+  try(dbExecute(con, "VACUUM"), silent = TRUE)
 
   # Remember which sites changed (Contact DC Operators tab)
   tryCatch(record_site_activity(new_current, new_pipeline),
            error = function(e) message("Site activity not updated: ", conditionMessage(e)))
+
+  invisible(TRUE)
 }
 
+# Returns TRUE when the version was restored, FALSE when it is no longer in
+# the history (only the newest MAX_VERSIONS are kept).
 restore_version <- function(v) {
+  tbl_name <- history_table(v)
+  pipe_tbl <- history_table(v, pipeline = TRUE)
+
   con <- get_con()
-  
-  tbl_name <- paste0("dc_history_v", v)
-  
-  if (!tbl_name %in% dbListTables(con)) {
+  tbls <- dbListTables(con)
+
+  if (!tbl_name %in% tbls) {
     dbDisconnect(con)
     return(FALSE)
   }
-  
+
   old_current <- dbReadTable(con, tbl_name)
-  pipe_tbl <- paste0("dc_pipeline_history_v", v)
-  
-  old_pipeline <- if (pipe_tbl %in% dbListTables(con)) dbReadTable(con, pipe_tbl) else tibble()
-  
+  old_pipeline <- if (pipe_tbl %in% tbls) dbReadTable(con, pipe_tbl) else empty_pipeline_tbl()
+
   dbDisconnect(con)
-  
-  save_new_version(old_current, old_pipeline, note = paste("Restored from version", v))
-  
+
+  save_new_version(old_current, old_pipeline, note = paste("Restored from version", as.integer(v)))
+
   TRUE
 }
 
@@ -1189,61 +1353,92 @@ get_stored_signature <- function() {
   if (nrow(df) == 0) NA_character_ else df$signature[1]
 }
 
-set_stored_signature <- function(sig) {
-  con <- get_con()
-  on.exit(dbDisconnect(con), add = TRUE)
-  
-  dbWriteTable(
-    con, "import_state",
-    tibble(signature = sig, imported_at = as.character(Sys.time())),
-    overwrite = TRUE
-  )
-}
 
 # ============================================================
 # IMPORT DC.XLSX
 # ============================================================
 
-import_master_excel <- function(progress_fn = NULL) {
-  if (!file.exists(MASTER_FILE)) {
-    stop(paste0(
-      "Could not find ", MASTER_FILE,
-      ". Make sure it is in the same folder as app.R."
-    ))
-  }
-  
+# allow_shrink = TRUE only for the manual, password-protected Refresh button
+# (see SHRINK_GUARD_RATIO near the top).
+import_master_excel <- function(progress_fn = NULL, allow_shrink = FALSE) {
+  validate_master_file(MASTER_FILE)
+
   # Hash before reading so a mid-import edit isn't mistaken for "already imported".
   import_sig <- file_signature()
-  
-  raw <- readxl::read_excel(MASTER_FILE, col_types = "text")
-  
+
+  raw <- tryCatch(
+    readxl::read_excel(MASTER_FILE, col_types = "text"),
+    error = function(e) {
+      stop("Could not read ", MASTER_FILE, " as an Excel workbook: ",
+           conditionMessage(e), call. = FALSE)
+    }
+  )
+
   parsed <- clean_master_df(raw)
-  
+
   existing_current <- tryCatch(load_current(), error = function(e) NULL)
-  
+
+  n_old <- if (is.null(existing_current)) 0L else sum(!is.na(existing_current$Operator))
+  n_new <- sum(!is.na(parsed$current$Operator))
+
+  if (!allow_shrink && n_old >= SHRINK_GUARD_MIN_SITES && n_new < SHRINK_GUARD_RATIO * n_old) {
+    stop("the workbook lists ", n_new, " sites but the dashboard has ", n_old,
+         ". That looks like a half-saved or wrong file, so it was not imported. ",
+         "If the drop is real, use Version History > Refresh from DC.xlsx.",
+         call. = FALSE)
+  }
+
   parsed$current <- geocode_current(
     parsed$current,
     existing_current = existing_current,
     progress_fn = progress_fn
   )
-  
+
   # Each upcoming-capacity entry inherits the coordinates of its own sheet row
   parsed$pipeline <- parsed$pipeline %>%
     left_join(parsed$current %>% select(row_id, Latitude, Longitude), by = "row_id") %>%
     select(-row_id)
-  
+
   parsed$current <- parsed$current %>% select(-row_id)
-  
-  save_new_version(parsed$current, parsed$pipeline, note = "Refresh from DC.xlsx")
-  save_import_flags(parsed$flags)
-  set_stored_signature(import_sig)
-  
+
+  # One transaction: data, history, data-quality list and import signature
+  save_new_version(parsed$current, parsed$pipeline, note = "Refresh from DC.xlsx",
+                   flags = parsed$flags, signature = import_sig)
+
   list(
     current = parsed$current,
     pipeline = parsed$pipeline,
     flags = parsed$flags,
     quarters = parsed$quarters
   )
+}
+
+# ---------- Status of the last automatic import ----------
+# Automatic imports (app start, SharePoint sync) run with nobody watching.
+# When one fails the app keeps the last good data, but the failure used to be
+# visible only in the server log. The message is kept here and shown to each
+# person when they open the dashboard, until an import succeeds again.
+import_status <- new.env()
+import_status$error <- NULL
+
+# Web addresses can carry one-time access tokens (SharePoint download links
+# do), so they are removed before a message is logged or shown on screen.
+scrub_urls <- function(x) gsub("https?://[^[:space:]\"'<>]+", "<link removed>", x)
+
+# `user_msg`: what colleagues see. The technical reason (HTTP codes, OAuth
+# details) goes to the server log only - it means nothing to the sales team.
+# Without `user_msg`, the reason itself is shown (used for workbook problems,
+# whose messages are already written in plain English).
+note_import_error <- function(what, e, user_msg = NULL) {
+  msg <- scrub_urls(conditionMessage(e))
+  import_status$error <- user_msg %||% paste0(what, " failed: ", msg)
+  cat(what, "FAILED (keeping current data):", msg, "\n")
+  invisible(FALSE)
+}
+
+note_import_ok <- function() {
+  import_status$error <- NULL
+  invisible(TRUE)
 }
 
 # ============================================================
@@ -1289,6 +1484,42 @@ sp_enc <- function(p) {
         collapse = "/")
 }
 
+# Downloads the workbook when SharePoint has a newer copy (or there is no
+# local copy yet) and points MASTER_FILE at it. Errors go to the caller.
+sp_fetch <- function() {
+  if (is.null(sp_state$site_id)) {
+    u <- httr2::url_parse(SP_SITE_URL)
+    sp_state$site_id <- sp_get(paste0("/sites/", u$hostname, ":", sub("/$", "", u$path)))$id
+  }
+  item <- sp_get(paste0("/sites/", sp_state$site_id, "/drive/root:/", sp_enc(SP_FILE_PATH)))
+
+  if (!identical(item$eTag, sp_state$etag) || !file.exists(SP_LOCAL_FILE)) {
+    url <- item[["@microsoft.graph.downloadUrl"]]
+    if (is.null(url) || !nzchar(url)) {
+      stop("SharePoint did not return a download link for the workbook.")
+    }
+
+    tmp <- paste0(SP_LOCAL_FILE, ".part")
+    httr2::request(url) |>
+      httr2::req_timeout(60) |>
+      httr2::req_perform(path = tmp)
+
+    # Check the download BEFORE it replaces the last good copy, so a cut-off
+    # download or an error page can never become the "master file".
+    tryCatch(validate_master_file(tmp), error = function(e) {
+      unlink(tmp)
+      stop(e)
+    })
+    if (!file.rename(tmp, SP_LOCAL_FILE)) stop("Could not save the downloaded workbook.")
+
+    sp_state$etag <- item$eTag
+    cat("SharePoint: downloaded workbook (modified", item$lastModifiedDateTime, ")\n")
+  }
+
+  MASTER_FILE <<- SP_LOCAL_FILE
+  invisible(TRUE)
+}
+
 # Returns TRUE when new data was imported
 sp_sync <- function(force = FALSE) {
   if (!SP_SYNC) return(FALSE)
@@ -1296,29 +1527,21 @@ sp_sync <- function(force = FALSE) {
   sp_state$last_check <- as.numeric(Sys.time())
 
   tryCatch({
-    if (is.null(sp_state$site_id)) {
-      u <- httr2::url_parse(SP_SITE_URL)
-      sp_state$site_id <- sp_get(paste0("/sites/", u$hostname, ":", sub("/$", "", u$path)))$id
-    }
-    item <- sp_get(paste0("/sites/", sp_state$site_id, "/drive/root:/", sp_enc(SP_FILE_PATH)))
+    sp_fetch()
 
-    if (!identical(item$eTag, sp_state$etag) || !file.exists(SP_LOCAL_FILE)) {
-      tmp <- paste0(SP_LOCAL_FILE, ".part")
-      httr2::request(item[["@microsoft.graph.downloadUrl"]]) |>
-        httr2::req_timeout(60) |>
-        httr2::req_perform(path = tmp)
-      file.rename(tmp, SP_LOCAL_FILE)
-      sp_state$etag <- item$eTag
-      cat("SharePoint: downloaded workbook (modified", item$lastModifiedDateTime, ")\n")
+    if (identical(file_signature(), get_stored_signature())) {
+      note_import_ok()
+      return(FALSE)
     }
-    MASTER_FILE <<- SP_LOCAL_FILE
-
-    if (identical(file_signature(), get_stored_signature())) return(FALSE)
     cat("SharePoint: workbook changed, importing...\n")
     import_master_excel()
+    note_import_ok()
     TRUE
   }, error = function(e) {
-    cat("SharePoint sync failed (keeping current data):", conditionMessage(e), "\n")
+    note_import_error(
+      "SharePoint sync", e,
+      user_msg = "Couldn't check SharePoint for a newer copy of the master workbook."
+    )
     FALSE
   })
 }
@@ -1347,7 +1570,7 @@ if (!file.exists(MASTER_FILE)) {
       }
     )
   }, error = function(e) {
-    cat("Startup import FAILED:", conditionMessage(e), "\n")
+    note_import_error("Startup import", e)
     cat("App will start with existing SQLite data instead.\n")
     NULL
   })
@@ -2718,45 +2941,7 @@ window.dcMail = {
     if (w) { try { w.opener = null; } catch (e) {} }
     Shiny.setInputValue('ct_opened', { n: Date.now(), via: 'outlook', blocked: !w }, { priority: 'event' });
   },
-  // The computer's default mail app (mailto:) - the Outlook app when Outlook
-  // is set as the default mail app
-  desktop: function() {
-    var p = this.payload(); if (!p) return;
-    var to = this.to().join(',');
-    var body = p.body.replace(/\r?\n/g, '\r\n');
-    var url = 'mailto:' + to + '?subject=' + encodeURIComponent(p.subject) + '&body=' + encodeURIComponent(body);
-    var long = url.length > 1900;
-    if (long) {
-      this.copyText(p.body);
-      url = 'mailto:' + to + '?subject=' + encodeURIComponent(p.subject) +
-            '&body=' + encodeURIComponent('(The email text is on your clipboard - paste it here.)');
-    }
-    var a = document.createElement('a');
-    a.href = url; a.target = '_top'; a.rel = 'noopener';
-    document.body.appendChild(a); a.click(); a.remove();
-    Shiny.setInputValue('ct_opened', { n: Date.now(), via: 'desktop', long: long }, { priority: 'event' });
-  },
-  // Where "Open in Outlook" goes: 'web' (default) or 'desktop'.
-  // Remembered per person, in their own browser.
-  pref: function() {
-    try { return localStorage.getItem('dcMailVia') === 'desktop' ? 'desktop' : 'web'; }
-    catch (e) { return 'web'; }
-  },
-  setPref: function(v) {
-    try { localStorage.setItem('dcMailVia', v); } catch (e) {}
-    this.sync();
-  },
-  // Show the saved choice on the switch under the button
-  sync: function() {
-    var v = this.pref();
-    $('.ct-via-opt').each(function() {
-      var on = this.getAttribute('data-via') === v;
-      $(this).toggleClass('is-on', on).attr('aria-pressed', on ? 'true' : 'false');
-    });
-  },
-  open: function() {
-    if (this.pref() === 'desktop') this.desktop(); else this.outlook();
-  },
+  open: function() { this.outlook(); },
   copy: function() {
     var p = this.payload(); if (!p) return;
     this.copyText('To: ' + this.to().join(', ') + '\nSubject: ' + p.subject + '\n\n' + p.body);
@@ -2784,7 +2969,6 @@ $(document).on('shown.bs.tab', function() {
 });
 // The preview is redrawn often; re-apply the saved choice each time
 $(document).on('shiny:value', function(e) {
-  if (e.name === 'ct_preview') setTimeout(function() { dcMail.sync(); }, 0);
 });
 )---"
 
@@ -2965,17 +3149,6 @@ CONTACT_CSS <- r"---(
 .ct-btn-outlook { display: inline-flex; align-items: center; gap: 8px; font-weight: 650; padding: 8px 16px; border-radius: 10px; box-shadow: 0 8px 20px rgba(59,130,246,.35); }
 .ct-btn-ghost { display: inline-flex; align-items: center; gap: 7px; padding: 8px 13px; border-radius: 10px; border: 1px solid var(--line-2); background: transparent; color: var(--ink); font-weight: 600; font-size: 13px; }
 .ct-btn-ghost:hover { border-color: var(--blue); color: #fff; }
-.ct-alt { width: 100%; text-align: right; font-size: 11.5px; color: var(--ink-3); margin-top: -2px; }
-.ct-alt a { color: var(--ink-2); text-decoration: underline dotted; cursor: pointer; }
-.ct-alt a:hover { color: #fff; }
-.ct-alt { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-.ct-via { display: inline-flex; padding: 2px; gap: 2px; border-radius: 8px; background: rgba(8,12,18,.7); border: 1px solid var(--line-2); }
-.ct-via-opt {
-  border: 0; background: transparent; color: var(--ink-3); font-size: 11.5px; font-weight: 600;
-  padding: 3px 9px; border-radius: 6px; cursor: pointer; transition: all .15s ease;
-}
-.ct-via-opt:hover { color: var(--ink); }
-.ct-via-opt.is-on { background: rgba(59,130,246,.22); color: #DBEAFE; }
 .ct-empty { padding: 60px 20px; text-align: center; color: var(--ink-3); font-size: 13.5px; }
 .ct-empty .ic { width: 56px; height: 56px; border-radius: 16px; margin: 0 auto 14px; display: flex; align-items: center; justify-content: center; font-size: 22px; background: rgba(59,130,246,.12); color: var(--blue-2); }
 .ct-empty h5 { color: #F1F5F9; font-weight: 700; margin: 0 0 4px; font-size: 15px; }
@@ -3595,20 +3768,11 @@ contact_server <- function(input, output, session, raw_data, raw_pipeline, today
                    span(style = "opacity:.75", paste0("  +  ", nrow(rows), if (nrow(rows) == 1) " site" else " sites")))),
           tags$button(type = "button", class = "ct-btn-ghost", onclick = "dcMail.copy()",
                       icon("copy"), "Copy"),
-          # Main button: Outlook on the web, unless this person switched to the desktop app
+          # Main button: always Outlook on the web (see the note at the top
+          # of the file for why the Outlook app is not offered)
           tags$button(type = "button", class = "btn btn-primary ct-btn-outlook", onclick = "dcMail.open()",
-                      icon("envelope-open-text"), "Open in Outlook"),
-          div(class = "ct-alt",
-              span("Opens in"),
-              span(class = "ct-via",
-                   tags$button(type = "button", class = "ct-via-opt is-on", `data-via` = "web",
-                               onclick = "dcMail.setPref('web')", `aria-pressed` = "true",
-                               title = "Outlook on the web (works for everyone with Microsoft 365)",
-                               "Outlook on the web"),
-                   tags$button(type = "button", class = "ct-via-opt", `data-via` = "desktop",
-                               onclick = "dcMail.setPref('desktop')", `aria-pressed` = "false",
-                               title = "Your computer's default mail app. Pick this only if that is Outlook.",
-                               "Desktop app")))),
+                      title = "Opens a new draft in Outlook on the web, with everything filled in",
+                      icon("envelope-open-text"), "Open in Outlook")),
       div(id = "contact_payload", style = "display:none",
           `data-mail` = as.character(jsonlite::toJSON(
             list(subject = mail$subject, body = mail$body), auto_unbox = TRUE)))
@@ -3620,15 +3784,9 @@ contact_server <- function(input, output, session, raw_data, raw_pipeline, today
     if (identical(o$via, "outlook") && isTRUE(o$blocked)) {
       showNotification("Your browser blocked the new tab. Allow pop-ups for this site and try again.",
                        type = "warning", duration = 8)
-    } else if (isTRUE(o$long)) {
-      showNotification("Long email: the text is on your clipboard. Paste it into the draft.",
-                       type = "warning", duration = 8)
-    } else if (identical(o$via, "outlook")) {
+    } else {
       showNotification(paste("Draft opened in Outlook on the web. If you only see the inbox,",
                              "sign in there first and click again."), duration = 7)
-    } else {
-      showNotification(paste("Draft sent to your computer's mail app. If the wrong app opened,",
-                             "switch to \"Outlook on the web\" under the button."), duration = 7)
     }
   })
   observeEvent(input$ct_copied, showNotification("Email copied to the clipboard.", duration = 3))
@@ -3652,16 +3810,28 @@ range_slider <- function(id, min = 0, max = 100, value = c(0, 100), step = 1) {
   )
 }
 
-# Headline number tile
-kpi <- function(tone, ic, label, out_id) {
-  div(
-    class = paste("kpi", paste0("kpi-", tone)),
-    div(class = "kpi-icon", icon(ic)),
+# Hover / keyboard-focus tooltip in the dashboard's own style. (A plain
+# title="" attribute shows the browser's grey system box, which looks out of
+# place on the dark theme and covers the tabs.)
+with_tip <- function(tag, text, placement = "bottom") {
+  if (is.null(text)) return(tag)
+  bslib::tooltip(tag, text, placement = placement)
+}
+
+# Headline number tile. `hint` is the tooltip that explains exactly what
+# the number counts.
+kpi <- function(tone, ic, label, out_id, hint = NULL) {
+  with_tip(
     div(
-      class = "kpi-text",
-      div(class = "kpi-label", label),
-      div(class = "kpi-value", textOutput(out_id, inline = TRUE))
-    )
+      class = paste("kpi", paste0("kpi-", tone)),
+      div(class = "kpi-icon", icon(ic)),
+      div(
+        class = "kpi-text",
+        div(class = "kpi-label", label),
+        div(class = "kpi-value", textOutput(out_id, inline = TRUE))
+      )
+    ),
+    hint
   )
 }
 
@@ -4184,7 +4354,12 @@ a.pill.pill-warn:hover { border-color: var(--amber); color: #FDE68A; }
 .selectize-dropdown {
   background-color: var(--panel) !important; color: var(--ink) !important;
   border-color: var(--line) !important;
+  z-index: 5000 !important;               /* float above sidebar/accordion */
+  box-shadow: 0 12px 32px rgba(0,0,0,.55);
 }
+.selectize-dropdown .selectize-dropdown-content { max-height: 320px !important; }
+.selectize-dropdown .option { padding: 7px 12px; }
+.selectize-dropdown .active { background: rgba(59,130,246,.22) !important; color: #fff !important; }
 .form-control:focus, .selectize-input.focus {
   box-shadow: 0 0 0 .2rem rgba(59,130,246,.25) !important;
   border-color: var(--blue) !important;
@@ -4611,7 +4786,11 @@ POLISH_CSS <- r"---(
   -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
   padding-top: 10px !important; padding-bottom: 10px !important;
 }
-.app-title img { box-shadow: 0 0 0 1px var(--line-2); }
+/* Wordmark sits straight on the header: no box or ring around it */
+.app-title img.app-logo {
+  height: 30px; width: auto; border-radius: 0; box-shadow: none;
+  padding-right: 18px; margin-right: 2px; border-right: 1px solid var(--line-2);
+}
 .app-title-name { font-size: 19px; background: linear-gradient(90deg, #F8FAFC, #BFDBFE);
   -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }
 
@@ -4726,6 +4905,492 @@ table.dataTable td.dt-right, table.dataTable th.dt-right { text-align: right; fo
   .nav-tabs { display: flex !important; }
   .nav-tabs .nav-link { padding: 7px 11px !important; font-size: 12.5px !important; }
 }
+)---"
+
+# ---------- UX layer: states, feedback, narrow screens, accessibility ----------
+# Loaded after everything else. It only adds to the look above:
+# pop-up messages, error and empty states, the "disconnected" screen,
+# tables on small screens, and keyboard / screen-reader support.
+UX_CSS <- r"---(
+/* ---------- Pop-up messages (bottom right) ---------- */
+#shiny-notification-panel { width: min(400px, calc(100vw - 24px)); }
+.shiny-notification {
+  background: var(--panel-2) !important; color: var(--ink) !important;
+  border: 1px solid var(--line-2) !important; border-left: 4px solid var(--blue) !important;
+  border-radius: 12px !important; box-shadow: 0 14px 34px rgba(0,0,0,.45) !important;
+  opacity: 1 !important; font-size: 13.5px; line-height: 1.45; padding: 12px 34px 12px 14px !important;
+}
+.shiny-notification-message { border-left-color: var(--green) !important; }
+.shiny-notification-warning { border-left-color: var(--amber) !important; }
+.shiny-notification-error   { border-left-color: #EF4444 !important; }
+.shiny-notification-close { color: var(--ink-2) !important; opacity: .9; }
+.shiny-notification-close:hover { color: #fff !important; }
+.shiny-notification .progress { background: var(--line); height: 6px; border-radius: 999px; }
+.shiny-notification .progress-bar { background: var(--blue); }
+
+/* ---------- Error inside a chart, table or panel ---------- */
+/* (:not(:empty) leaves outputs that are simply waiting for a choice untouched) */
+.shiny-output-error:not(:empty):not(.shiny-output-error-validation) {
+  color: #FCA5A5 !important; background: rgba(239,68,68,.08);
+  border: 1px solid rgba(239,68,68,.35); border-radius: 10px;
+  padding: 10px 14px; font-size: 13px; line-height: 1.45;
+}
+.shiny-output-error-validation { color: var(--ink-2) !important; font-size: 13px; }
+
+/* ---------- "No results" note on a map ---------- */
+.dc-map-empty {
+  background: rgba(15,22,32,.94); color: #E6EDF6; border: 1px solid #2A3A50;
+  border-radius: 10px; padding: 9px 13px; max-width: 270px;
+  font: 600 12.5px/1.45 Inter, system-ui, sans-serif; box-shadow: 0 8px 22px rgba(0,0,0,.35);
+}
+
+/* ---------- Inline notices (Version History) ---------- */
+.dc-inline-warn {
+  display: flex; gap: 10px; align-items: flex-start; max-width: 70ch;
+  margin: 0 0 12px; padding: 10px 14px; border-radius: 10px;
+  border: 1px solid rgba(245,158,11,.4); background: rgba(245,158,11,.08);
+  color: #FCD34D; font-size: 13px; line-height: 1.45;
+}
+.dc-inline-warn .fa, .dc-inline-warn svg { margin-top: 3px; }
+.pw-hint { color: var(--ink-3); font-size: 12.5px; margin: 6px 0 0; }
+
+/* ---------- Data Centers > Location ---------- */
+/* The scope switch used to sit flush against the first field label. */
+.loc-scope { margin-bottom: 16px; }
+.loc-fields .shiny-input-container { margin-bottom: 14px; }
+.loc-fields > .shiny-input-container:last-child { margin-bottom: 2px; }
+/* Field labels are quieter than the section title above them (they were
+   larger than it), matching the labels on the Upcoming Capacity tab. */
+.loc-fields .control-label {
+  margin: 0 2px 6px; font-size: 11.5px; font-weight: 600; color: var(--ink-3);
+}
+
+/* ---------- Tooltips (KPI tiles, PDF buttons) ---------- */
+.tooltip {
+  --bs-tooltip-bg: #0B1220; --bs-tooltip-color: #E6EDF6; --bs-tooltip-opacity: 1;
+  --bs-tooltip-max-width: 300px; --bs-tooltip-padding-x: 12px; --bs-tooltip-padding-y: 9px;
+  --bs-tooltip-font-size: 12.5px; --bs-tooltip-border-radius: 10px;
+}
+.tooltip .tooltip-inner {
+  border: 1px solid var(--line-2); box-shadow: 0 12px 28px rgba(0,0,0,.45);
+  text-align: left; line-height: 1.45; font-weight: 500;
+}
+
+/* ---------- Disconnected (the site goes to sleep when idle) ---------- */
+#shiny-disconnected-overlay { background: #080C12 !important; opacity: .8 !important; }
+#ss-connect-dialog {
+  background: var(--panel-2) !important; color: var(--ink) !important;
+  border: 1px solid var(--line-2) !important; border-radius: 12px !important;
+  box-shadow: 0 14px 34px rgba(0,0,0,.5) !important; padding: 14px 18px !important;
+  font-family: Inter, system-ui, sans-serif !important;
+}
+#ss-connect-dialog a { color: var(--blue-2) !important; font-weight: 650; }
+
+/* ---------- Tables ---------- */
+/* Wide tables scroll sideways inside their card instead of stretching the page */
+.dataTables_wrapper { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+table.dataTable tbody td { font-variant-numeric: tabular-nums; }
+.dataTables_wrapper .dataTables_info { font-size: 12.5px; }
+.dataTables_wrapper .dataTables_empty { color: var(--ink-2) !important; padding: 22px 12px !important; }
+
+/* ---------- Narrow screens ---------- */
+@media (max-width: 576px) {
+  .dataTables_wrapper .dataTables_length, .dataTables_wrapper .dataTables_filter {
+    float: none !important; text-align: left !important; margin-bottom: 8px;
+  }
+  .dataTables_wrapper .dataTables_filter label { display: block; }
+  .dataTables_wrapper .dataTables_filter input { width: 100%; margin-left: 0 !important; margin-top: 4px; }
+  .dataTables_wrapper .dataTables_paginate { float: none !important; text-align: left !important; margin-top: 8px; }
+  .card-footer .btn { flex: 1 1 100%; margin-left: 0 !important; }
+  .dc-card-hint { flex-basis: 100%; margin-left: 0 !important; }
+  .modal-dialog { margin: 12px; }
+}
+)---"
+
+# ---------- Elevation layer: depth, glass, glow, hero KPIs (loaded last) ----------
+ELEVATE_CSS <- r"---(
+/* =====================================================================
+   ELEVATION LAYER  (dark, loaded last)
+   Same dark identity, with depth: an aurora backdrop, glass panels with
+   gradient edges, hero KPIs with count-up numbers, glowing data marks,
+   a dark basemap, and a restrained one-time entrance.
+   ===================================================================== */
+:root {
+  --bg: #060A10;
+  --panel: #0E151F;
+  --panel-2: #121B27;
+  --line: rgba(148,163,184,.14);
+  --line-2: rgba(148,163,184,.26);
+  --cyan: #22D3EE;
+  --glow-blue: rgba(59,130,246,.45);
+  --glow-cyan: rgba(34,211,238,.40);
+  --font-num: 'Space Grotesk', 'Inter', system-ui, sans-serif;
+  --ease: cubic-bezier(.2,.75,.2,1);
+}
+
+/* ---------- Backdrop: aurora + fine dot grid ---------- */
+html, body { background-color: var(--bg) !important; }
+body {
+  background-image:
+    radial-gradient(900px 520px at 12% -8%, rgba(34,211,238,.10), transparent 62%),
+    radial-gradient(1000px 560px at 92% -12%, rgba(99,102,241,.16), transparent 60%),
+    radial-gradient(900px 500px at 50% 118%, rgba(59,130,246,.10), transparent 60%) !important;
+  background-attachment: fixed !important;
+}
+body::before {
+  content: ""; position: fixed; inset: 0; z-index: 0; pointer-events: none;
+  background-image: radial-gradient(rgba(148,163,184,.16) 1px, transparent 1.2px);
+  background-size: 26px 26px;
+  -webkit-mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 0%, transparent 78%);
+          mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 0%, transparent 78%);
+  opacity: .55;
+}
+.bslib-page-sidebar, .bslib-sidebar-layout { position: relative; z-index: 1; }
+.bslib-sidebar-layout > .main { padding: 22px 28px 44px !important; }
+
+/* ---------- Header ---------- */
+.bslib-page-sidebar > header, .bslib-page-title {
+  background:
+    linear-gradient(180deg, rgba(18,27,39,.92), rgba(9,14,21,.88)) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(1.3); backdrop-filter: blur(16px) saturate(1.3);
+  border-bottom: 0 !important;
+  box-shadow: 0 1px 0 rgba(96,165,250,.22), 0 18px 44px -18px rgba(0,0,0,.8);
+  position: relative; z-index: 5;
+}
+.bslib-page-sidebar > header::after, .bslib-page-title::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1px; pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(34,211,238,.9) 18%, rgba(99,102,241,.9) 62%, transparent);
+  opacity: .55;
+}
+.app-title-name {
+  font-family: var(--font-num); font-size: 21px !important; font-weight: 600; letter-spacing: -.02em;
+  background-image: linear-gradient(90deg, #FFFFFF 10%, #A5D8FF 90%) !important;
+  -webkit-background-clip: text !important; background-clip: text !important;
+  -webkit-text-fill-color: transparent !important;
+}
+.app-title-sub { color: #8FA3BB !important; }
+.app-title img.app-logo { filter: drop-shadow(0 0 14px rgba(96,165,250,.35)); }
+.pill {
+  background: rgba(148,163,184,.08) !important; border-color: rgba(148,163,184,.28) !important;
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); transition: border-color .2s var(--ease), background .2s var(--ease);
+}
+a.pill:hover { background: rgba(59,130,246,.18) !important; }
+.pill .live-dot { animation: livePulse 2.6s ease-out infinite; }
+@keyframes livePulse {
+  0% { box-shadow: 0 0 0 0 rgba(34,197,94,.55); }
+  70%, 100% { box-shadow: 0 0 0 8px rgba(34,197,94,0); }
+}
+
+/* ---------- Tabs ---------- */
+.nav-tabs {
+  background: linear-gradient(180deg, rgba(20,30,43,.8), rgba(12,19,28,.8)) !important;
+  border: 1px solid var(--line-2) !important; border-radius: 14px !important;
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.05), 0 10px 30px -14px rgba(0,0,0,.7);
+}
+.nav-tabs .nav-link { position: relative; transition: color .2s var(--ease), background .2s var(--ease), box-shadow .3s var(--ease) !important; }
+.nav-tabs .nav-link.active {
+  background: linear-gradient(135deg, #3B82F6 0%, #4F6BF0 55%, #6366F1 100%) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.28), 0 8px 24px -4px rgba(79,107,240,.65) !important;
+  color: #fff !important;
+}
+
+/* ---------- Glass cards with gradient edge ---------- */
+.card {
+  position: relative; border: 1px solid transparent !important; border-radius: 16px !important;
+  background:
+    linear-gradient(180deg, rgba(20,30,43,.96), rgba(11,17,26,.96)) padding-box,
+    linear-gradient(160deg, rgba(148,163,184,.34), rgba(148,163,184,.08) 38%, rgba(59,130,246,.22)) border-box !important;
+  box-shadow: 0 24px 56px -28px rgba(0,0,0,.85), 0 2px 0 rgba(255,255,255,.02) inset !important;
+  transition: transform .35s var(--ease), box-shadow .35s var(--ease) !important;
+}
+.card::before {
+  content: ""; position: absolute; left: 14%; right: 14%; top: 0; height: 1px; pointer-events: none; z-index: 2;
+  background: linear-gradient(90deg, transparent, rgba(147,197,253,.75), transparent); opacity: .7;
+}
+.card:hover { box-shadow: 0 28px 60px -26px rgba(0,0,0,.9), 0 0 0 1px rgba(96,165,250,.18), 0 0 40px -14px var(--glow-blue) !important; }
+.card-header, .card-header.dc-card-head {
+  background: linear-gradient(180deg, rgba(59,130,246,.07), transparent) !important;
+  border-bottom: 1px solid var(--line) !important; border-radius: 16px 16px 0 0 !important;
+}
+.dc-card-ic {
+  width: 30px !important; height: 30px !important; border-radius: 9px !important;
+  background: linear-gradient(145deg, rgba(59,130,246,.28), rgba(34,211,238,.12)) !important;
+  box-shadow: inset 0 0 0 1px rgba(96,165,250,.32), 0 0 18px -4px var(--glow-blue) !important;
+  color: #BFE3FF !important;
+}
+.dc-card-title { font-family: var(--font-num); font-size: 15px !important; letter-spacing: -.01em; }
+.card-footer { background: rgba(8,12,18,.35) !important; border-top: 1px solid var(--line) !important; border-radius: 0 0 16px 16px !important; }
+
+/* ---------- Hero KPIs ---------- */
+.kpi {
+  --accent2: color-mix(in srgb, var(--accent, #3B82F6) 70%, #22D3EE);
+  position: relative; padding: 22px 24px !important; border-radius: 18px !important; gap: 18px !important;
+  border: 1px solid transparent !important;
+  background:
+    radial-gradient(320px 160px at 100% 0%, color-mix(in srgb, var(--accent, #3B82F6) 26%, transparent), transparent 70%),
+    linear-gradient(180deg, rgba(21,31,45,.97), rgba(10,16,25,.97)) padding-box,
+    linear-gradient(150deg, color-mix(in srgb, var(--accent, #3B82F6) 70%, transparent), rgba(148,163,184,.10) 45%, rgba(148,163,184,.06)) border-box !important;
+  box-shadow: 0 26px 50px -30px rgba(0,0,0,.9), 0 0 60px -34px var(--accent, #3B82F6) !important;
+  animation: kpiRise .8s var(--ease) backwards;
+}
+.kpi::before { display: none !important; }
+.kpi::after {                                     /* quiet baseline that says "live" */
+  content: ""; position: absolute; left: 24px; right: 24px; bottom: 0; height: 2px; border-radius: 2px;
+  background: linear-gradient(90deg, var(--accent, #3B82F6), transparent 70%); opacity: .8;
+}
+.col-sm-4:nth-child(2) .kpi, .bslib-grid > *:nth-child(2) .kpi { animation-delay: .08s; }
+.bslib-grid > *:nth-child(3) .kpi { animation-delay: .16s; }
+@keyframes kpiRise { from { opacity: 0; transform: translateY(14px) scale(.985); } to { opacity: 1; transform: none; } }
+.kpi:hover { transform: translateY(-3px) !important; }
+.kpi-icon {
+  width: 56px !important; height: 56px !important; border-radius: 16px !important; font-size: 21px !important;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--accent, #3B82F6) 34%, transparent), color-mix(in srgb, var(--accent, #3B82F6) 8%, transparent)) !important;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent, #3B82F6) 50%, transparent), 0 0 28px -6px var(--accent, #3B82F6) !important;
+}
+.kpi-label { text-transform: none !important; letter-spacing: 0 !important; font-size: 13px !important; font-weight: 550 !important; color: #A9B8CB !important; }
+.kpi-value {
+  font-family: var(--font-num); font-size: 44px !important; font-weight: 600 !important; line-height: 1.05 !important; letter-spacing: -.035em !important;
+  background: linear-gradient(180deg, #FFFFFF 30%, color-mix(in srgb, var(--accent, #3B82F6) 55%, #fff) 130%);
+  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+  font-variant-numeric: tabular-nums;
+}
+.kpi-yellow { --accent: #FBBF24; }
+.kpi-blue   { --accent: #3B82F6; }
+.kpi-teal   { --accent: #22D3EE; }
+.kpi-violet { --accent: #A78BFA; }
+
+/* ---------- Sidebar ---------- */
+.bslib-sidebar-layout > .sidebar {
+  background:
+    radial-gradient(420px 260px at 0% 0%, rgba(59,130,246,.10), transparent 70%),
+    linear-gradient(180deg, #0B121B, #080D14) !important;
+  border-right: 1px solid var(--line) !important;
+}
+.sb-summary {
+  border: 1px solid rgba(96,165,250,.28) !important; border-radius: 14px !important;
+  background: linear-gradient(145deg, rgba(59,130,246,.18), rgba(18,27,39,.9) 60%) !important;
+  box-shadow: 0 0 38px -16px var(--glow-blue), inset 0 1px 0 rgba(255,255,255,.06);
+}
+.sb-summary-main b { font-family: var(--font-num); font-weight: 600; letter-spacing: -.03em; }
+.sb-summary-bar, .rg-bar, .fc-bar { background: rgba(148,163,184,.14) !important; }
+.sb-summary-bar span, .rg-bar span, .fc-bar > span {
+  background-image: linear-gradient(90deg, rgba(255,255,255,.0), rgba(255,255,255,.28)) !important;
+  box-shadow: 0 0 12px -1px currentColor;
+}
+.fc-bar > span { background-color: #22D3EE !important; color: #22D3EE; background-image: linear-gradient(90deg, #3B82F6, #22D3EE) !important; }
+.pf-card, .accordion-item { background: rgba(18,27,39,.7) !important; border-color: var(--line) !important; border-radius: 12px !important; }
+.pf-card:focus-within { border-color: rgba(96,165,250,.45) !important; box-shadow: 0 0 0 3px rgba(59,130,246,.12); }
+.form-control, .selectize-input {
+  background-color: rgba(6,10,16,.85) !important; border: 1px solid var(--line-2) !important; border-radius: 10px !important;
+  transition: border-color .2s var(--ease), box-shadow .2s var(--ease);
+}
+.form-control:focus, .selectize-input.focus { box-shadow: 0 0 0 3px rgba(59,130,246,.28), 0 0 24px -8px var(--glow-blue) !important; }
+.selectize-dropdown { border-radius: 12px !important; background: rgba(14,21,31,.98) !important; border: 1px solid var(--line-2) !important; }
+.sb-search input#global_search { background-color: rgba(6,10,16,.9) !important; }
+.seg-toggle .shiny-options-group { background: rgba(6,10,16,.85) !important; border-radius: 10px !important; }
+.seg-toggle .form-check-input:checked + .form-check-label, .seg-toggle input:checked + span {
+  background: linear-gradient(135deg, #3B82F6, #5A67F2) !important; box-shadow: 0 6px 16px -4px rgba(79,107,240,.7) !important;
+}
+
+/* ---------- Capacity marks glow ---------- */
+.tl-fill { box-shadow: 0 0 10px -2px rgba(59,130,246,.0); }
+.tl-col.in .tl-fill { background: linear-gradient(180deg, #FDE68A, #F59E0B) !important; box-shadow: 0 0 14px -2px rgba(245,158,11,.7); }
+.tl-col:hover .tl-fill { filter: brightness(1.25); }
+.hl-btn.is-on { box-shadow: 0 0 0 1px rgba(245,158,11,.55), 0 0 34px -6px rgba(245,158,11,.5) !important; }
+.fc-card {
+  border-radius: 16px !important; border: 1px solid transparent !important;
+  background: linear-gradient(180deg, rgba(20,30,43,.96), rgba(11,17,26,.96)) padding-box,
+              linear-gradient(160deg, rgba(148,163,184,.3), rgba(148,163,184,.06)) border-box !important;
+  transition: transform .3s var(--ease), box-shadow .3s var(--ease);
+}
+.fc-card:hover { transform: translateY(-3px); box-shadow: 0 22px 40px -22px rgba(0,0,0,.9), 0 0 40px -16px var(--glow-blue); }
+.fc-card.rank-1 {
+  background: linear-gradient(180deg, rgba(23,36,58,.97), rgba(11,17,26,.97)) padding-box,
+              linear-gradient(150deg, #22D3EE, #3B82F6 45%, #6366F1) border-box !important;
+  box-shadow: 0 0 56px -18px var(--glow-cyan), 0 24px 50px -28px rgba(0,0,0,.9) !important;
+}
+.fc-pct { font-family: var(--font-num); font-weight: 600 !important; letter-spacing: -.03em; }
+
+/* ---------- Tables ---------- */
+table.dataTable thead th {
+  background: linear-gradient(180deg, rgba(59,130,246,.10), rgba(18,27,39,1)) !important;
+  border-bottom: 1px solid rgba(96,165,250,.35) !important;
+}
+table.dataTable tbody td { border-bottom: 1px solid rgba(148,163,184,.08) !important; transition: background-color .15s var(--ease); }
+table.dataTable tbody tr:hover td { background-color: rgba(59,130,246,.10) !important; }
+table.dataTable tbody tr:hover td:first-child { box-shadow: inset 3px 0 0 #3B82F6; }
+table.dataTable td.dt-right { font-family: var(--font-num); font-weight: 500; letter-spacing: -.01em; }
+.row-draft-btn { border-radius: 9px !important; }
+.row-draft-btn:hover { box-shadow: 0 8px 20px -6px rgba(59,130,246,.7) !important; }
+.note-btn:hover { box-shadow: 0 0 0 4px rgba(59,130,246,.25), 0 0 18px rgba(59,130,246,.5) !important; }
+
+/* ---------- Buttons ---------- */
+.btn { transition: transform .15s var(--ease), box-shadow .25s var(--ease), background .2s var(--ease), border-color .2s var(--ease); }
+.btn:active { transform: translateY(1px) scale(.985); }
+.btn-primary { background: linear-gradient(135deg, #3B82F6, #5A67F2) !important; border: 0 !important; box-shadow: 0 10px 24px -8px rgba(79,107,240,.8); }
+.btn-outline-primary:hover { box-shadow: 0 10px 24px -8px rgba(59,130,246,.7); }
+
+/* ---------- Map: dark basemap, glowing marks, glass controls ---------- */
+.leaflet-container {
+  background: #0A0F16 !important; border-radius: 0 0 16px 16px !important;
+  box-shadow: inset 0 0 90px rgba(0,0,0,.55);
+}
+.leaflet-overlay-pane path.leaflet-interactive {
+  filter: drop-shadow(0 0 6px rgba(34,211,238,.55));
+  transition: filter .2s var(--ease), stroke-width .2s var(--ease);
+}
+.leaflet-overlay-pane path.leaflet-interactive:hover { filter: drop-shadow(0 0 12px rgba(255,255,255,.85)); stroke-width: 3px; }
+.leaflet-popup-content-wrapper {
+  background: rgba(14,21,31,.96) !important; color: #E6EDF6 !important; border: 1px solid var(--line-2);
+  border-radius: 14px !important; box-shadow: 0 24px 50px -10px rgba(0,0,0,.8), 0 0 40px -14px var(--glow-blue) !important;
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+}
+.leaflet-popup-tip { background: rgba(14,21,31,.96) !important; border: 1px solid var(--line-2); }
+.leaflet-popup-content b { color: #fff; }
+.leaflet-popup-content a { color: #7DD3FC; }
+.leaflet-popup-close-button { color: #8394AB !important; }
+.leaflet-popup-content span[style*="B45309"] { color: #FBBF24 !important; }
+.map-note > summary { background: rgba(59,130,246,.16) !important; border-color: rgba(96,165,250,.4) !important; color: #BFDBFE !important; }
+.map-note-body { background: rgba(255,255,255,.04) !important; color: #CBD5E1 !important; border-left-color: #3B82F6 !important; }
+.map-draft-wrap { border-top-color: var(--line-2) !important; }
+.leaflet-tooltip {
+  background: rgba(10,15,22,.94) !important; color: #E6EDF6 !important; border: 1px solid var(--line-2) !important;
+  border-radius: 10px !important; box-shadow: 0 12px 28px rgba(0,0,0,.6) !important;
+}
+.leaflet-tooltip-top:before { border-top-color: rgba(10,15,22,.94) !important; }
+.leaflet-tooltip-bottom:before { border-bottom-color: rgba(10,15,22,.94) !important; }
+.leaflet-tooltip-left:before { border-left-color: rgba(10,15,22,.94) !important; }
+.leaflet-tooltip-right:before { border-right-color: rgba(10,15,22,.94) !important; }
+.dc-legend, .info.legend {
+  background: rgba(10,15,22,.86) !important; color: #CBD5E1 !important; border: 1px solid var(--line-2);
+  border-radius: 12px !important; box-shadow: 0 14px 34px rgba(0,0,0,.55) !important;
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+}
+.dc-legend-title { color: #F1F5F9; }
+.dc-legend-bar { background: linear-gradient(to right, #1E3A8A, #3B82F6, #22D3EE, #E0F2FE) !important; box-shadow: 0 0 14px -2px rgba(34,211,238,.5); }
+.dc-legend-scale { color: #8FA3BB !important; }
+.leaflet-control-attribution { background: rgba(6,10,16,.7) !important; color: #6B7C92 !important; }
+.leaflet-control-attribution a { color: #8FA3BB !important; }
+.leaflet-bar a { transition: background .2s var(--ease); }
+.marker-cluster div, .leaflet-marker-icon div { transition: transform .2s var(--ease); }
+
+/* ---------- Modals, toasts ---------- */
+.modal-content {
+  background: linear-gradient(180deg, rgba(20,30,43,.98), rgba(11,17,26,.98)) !important;
+  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  box-shadow: 0 40px 90px -20px rgba(0,0,0,.9), 0 0 60px -24px var(--glow-blue) !important;
+}
+.modal.fade .modal-dialog { transition: transform .35s var(--ease), opacity .25s ease; transform: translateY(14px) scale(.98); }
+.modal.show .modal-dialog { transform: none; }
+.shiny-notification { border-radius: 14px !important; background: rgba(18,27,39,.97) !important; -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
+
+/* ---------- Details ---------- */
+::selection { background: rgba(34,211,238,.32); color: #fff; }
+:focus-visible { outline: 2px solid var(--cyan) !important; outline-offset: 2px; }
+.tab-pane.active { animation: dcFade .4s var(--ease); }
+@media (prefers-reduced-motion: reduce) {
+  .kpi, .tab-pane.active, .pill .live-dot { animation: none !important; }
+}
+@media (max-width: 768px) {
+  .kpi-value { font-size: 32px !important; }
+  .kpi-icon { width: 46px !important; height: 46px !important; }
+  .bslib-sidebar-layout > .main { padding: 14px 12px 30px !important; }
+}
+)---"
+
+ELEVATE_JS <- r"---(
+// KPI numbers count up (or down) to each new value instead of snapping.
+// Only touches text that is a plain number; anything else is left as is.
+$(function() {
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function parse(t) {
+    var m = /^\s*(-?[\d,]*\.?\d+)\s*$/.exec(t || '');
+    return m ? parseFloat(m[1].replace(/,/g, '')) : null;
+  }
+  function decimals(t) { var m = /\.(\d+)\s*$/.exec(t); return m ? m[1].length : 0; }
+  function ease(x) { return 1 - Math.pow(1 - x, 3); }
+
+  function watch(el) {
+    if (el._cu) return;
+    var st = el._cu = { cur: parse(el.textContent), last: null, raf: 0 };
+    new MutationObserver(function() {
+      var txt = el.textContent;
+      if (txt === st.last) return;                 // our own animation frame
+      var to = parse(txt);
+      cancelAnimationFrame(st.raf);
+      if (reduce || to === null) { st.cur = to; st.last = null; return; }
+      var from = st.cur === null ? 0 : st.cur;
+      if (from === to) { st.cur = to; return; }
+      var d = decimals(txt), t0 = null, dur = 750;
+      (function frame(ts) {
+        if (t0 === null) t0 = ts;
+        var p = Math.min(1, (ts - t0) / dur);
+        st.cur = from + (to - from) * ease(p);
+        var out = p < 1
+          ? st.cur.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d })
+          : txt;
+        st.last = out;
+        el.textContent = out;
+        if (p < 1) { st.raf = requestAnimationFrame(frame); } else { st.cur = to; }
+      })(performance.now());
+    }).observe(el, { childList: true, characterData: true, subtree: true });
+  }
+  function scan() { document.querySelectorAll('.kpi-value .shiny-text-output').forEach(watch); }
+  scan();
+  new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
+});
+)---"
+
+UX_JS <- r"---(
+$(function() {
+  // Dropdown lists are attached to the page itself, so the sidebar cannot clip them.
+  // Keep an open list glued to its box when the sidebar (or page) scrolls.
+  document.addEventListener('scroll', function() {
+    document.querySelectorAll('select.selectized').forEach(function(sel) {
+      var z = sel.selectize;
+      if (z && z.isOpen) z.positionDropdown();
+    });
+  }, true);
+
+  // Names for screen readers on inputs that have no visible label.
+  // (Selectize draws its own text box, called "<id>-selectized".)
+  var LABELS = {
+    'global_search': 'Search operators, cities, states and countries',
+    'ct_filter': 'Search operators in the check-in queue',
+    'contact_to': 'Send to: email addresses, separated by commas',
+    'capacity_filter_lo': 'Minimum capacity in MW',
+    'capacity_filter_hi': 'Maximum capacity in MW',
+    'pipeline_mw_filter_lo': 'Minimum MW available',
+    'pipeline_mw_filter_hi': 'Maximum MW available',
+    'fc_need_lo': 'Minimum MW needed',
+    'fc_need_hi': 'Ideal MW needed',
+    'operator_filter-selectized': 'Operators',
+    'pipeline_state_filter-selectized': 'States',
+    'pipeline_country_filter-selectized': 'Countries',
+    'ct_operator-selectized': 'Operator to contact'
+  };
+  function nameInputs() {
+    Object.keys(LABELS).forEach(function(id) {
+      var el = document.getElementById(id);
+      if (el && !el.getAttribute('aria-label')) el.setAttribute('aria-label', LABELS[id]);
+    });
+  }
+  nameInputs();
+  $(document).on('shiny:sessioninitialized shiny:connected', function() { setTimeout(nameInputs, 400); });
+
+  // Password dialogs: start with the cursor in the box, and let Enter submit.
+  $(document).on('shown.bs.modal', function() {
+    $('#refresh_pw, #restore_pw').first().trigger('focus');
+  });
+  $(document).on('keydown', '#refresh_pw, #restore_pw', function(e) {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    var btn = this.id === 'refresh_pw' ? '#confirm_refresh' : '#confirm_restore';
+    $(this).trigger('change');                      // send the typed password first
+    setTimeout(function() { $(btn).trigger('click'); }, 60);
+  });
+});
 )---"
 
 # ---------- Upcoming Capacity: region filter tiles ----------
@@ -5066,8 +5731,11 @@ world_region_order <- function(regions) {
 ui <- page_sidebar(
   title = div(
     class = "app-title",
-    tags$img(src = "logo.png", alt = "",
-             onerror = "this.style.display='none'"),
+    # logo-header.png is logo.png cropped to the wordmark (the original has
+    # wide transparent margins, which made it sit off-centre in the header).
+    # The PDFs keep using logo.png.
+    tags$img(src = "logo-header.png", alt = "ByteBridge", class = "app-logo",
+             onerror = "this.onerror=null; this.src='logo.png'"),
     div(
       class = "app-title-text",
       div(class = "app-title-name", "Data Center Capacity"),
@@ -5093,7 +5761,7 @@ ui <- page_sidebar(
     warning = "#F59E0B",
     danger = "#EF4444",
     base_font = font_google("Inter", local = TRUE),
-    heading_font = font_google("Inter", local = TRUE)
+    heading_font = font_google("Space Grotesk", local = TRUE)
   ),
   
   tags$head(
@@ -5106,7 +5774,11 @@ ui <- page_sidebar(
     tags$style(HTML(CONTACT_CSS)),
     tags$style(HTML(REGION_CSS)),
     tags$script(HTML(REGION_JS)),
-    tags$style(HTML(POLISH_CSS))
+    tags$style(HTML(POLISH_CSS)),
+    tags$style(HTML(UX_CSS)),
+    tags$script(HTML(UX_JS)),
+    tags$style(HTML(ELEVATE_CSS)),
+    tags$script(HTML(ELEVATE_JS))
   ),
   
   # Spinners while outputs recalculate (needs bslib 0.7+, skipped otherwise)
@@ -5163,28 +5835,43 @@ ui <- page_sidebar(
         
         accordion_panel(
           "Location", value = "loc", icon = icon("location-dot"),
-          div(class = "seg-toggle",
-              radioButtons("scope", NULL,
-                           choices = c("US only" = "us", "Global" = "global"),
-                           selected = "global", inline = TRUE)),
-          selectizeInput("state_filter", "State (US)", choices = NULL, multiple = TRUE,
-                         options = list(placeholder = "All states",
-                                        plugins = list("remove_button"))),
-          conditionalPanel(
-            condition = "input.scope == 'global'",
-            selectizeInput("country_filter", "Country (non-US)", choices = NULL, multiple = TRUE,
-                           options = list(placeholder = "All countries",
+          # Same switch as Upcoming Capacity (icons included), so the two
+          # tabs read as one product. "loc-scope" adds the gap underneath.
+          div(class = "seg-toggle loc-scope",
+              radioButtons("scope", NULL, inline = TRUE, selected = "global",
+                           choiceNames = list(tagList(icon("flag-usa"), "US only"),
+                                              tagList(icon("earth-americas"), "Global")),
+                           choiceValues = c("us", "global"))),
+          # One list per scope, never both: states under "US only",
+          # countries under "Global" (same pattern as Upcoming Capacity).
+          div(
+            class = "loc-fields",
+            conditionalPanel(
+              condition = "input.scope == 'us'",
+              selectizeInput("state_filter", "State (US)", choices = NULL, multiple = TRUE,
+                             options = list(placeholder = "All states",
+                                            dropdownParent = "body",
+                                            plugins = list("remove_button")))
+            ),
+            conditionalPanel(
+              condition = "input.scope == 'global'",
+              selectizeInput("country_filter", "Country (non-US)", choices = NULL, multiple = TRUE,
+                             options = list(placeholder = "All countries",
+                                            dropdownParent = "body",
+                                            plugins = list("remove_button")))
+            ),
+            selectizeInput("city_filter", "City", choices = NULL, multiple = TRUE,
+                           options = list(placeholder = "All cities",
+                                          dropdownParent = "body",
                                           plugins = list("remove_button")))
-          ),
-          selectizeInput("city_filter", "City", choices = NULL, multiple = TRUE,
-                         options = list(placeholder = "All cities",
-                                        plugins = list("remove_button")))
+          )
         ),
         
         accordion_panel(
           "Operator", value = "op", icon = icon("building"),
           selectizeInput("operator_filter", NULL, choices = NULL, multiple = TRUE,
                          options = list(placeholder = "All operators",
+                                        dropdownParent = "body",
                                         plugins = list("remove_button")))
         ),
         
@@ -5232,6 +5919,7 @@ ui <- page_sidebar(
               span(class = "pf-select-ic", icon("magnifying-glass")),
               selectizeInput("pipeline_state_filter", NULL, choices = NULL, multiple = TRUE,
                              options = list(placeholder = "All states",
+                                            dropdownParent = "body",
                                             plugins = list("remove_button"))))
         ),
         conditionalPanel(
@@ -5241,6 +5929,7 @@ ui <- page_sidebar(
               span(class = "pf-select-ic", icon("magnifying-glass")),
               selectizeInput("pipeline_country_filter", NULL, choices = NULL, multiple = TRUE,
                              options = list(placeholder = "All countries",
+                                            dropdownParent = "body",
                                             plugins = list("remove_button"))))
         )
       ),
@@ -5291,9 +5980,12 @@ ui <- page_sidebar(
       
       layout_columns(
         col_widths = c(4, 4, 4),
-        kpi("yellow", "bolt", "Total capacity (MW est.)", "vb_capacity"),
-        kpi("blue", "building", "Operators in view", "vb_operators"),
-        kpi("teal", "city", "Cities in view", "vb_cities")
+        kpi("yellow", "bolt", "Total capacity (MW est.)", "vb_capacity",
+            hint = "Sum of the estimated MW for every site in view. Ranges such as 20-40 MW count as their midpoint."),
+        kpi("blue", "building", "Operators in view", "vb_operators",
+            hint = "Different operators among the sites that match the search and filters."),
+        kpi("teal", "city", "Cities in view", "vb_cities",
+            hint = "Different cities / markets among the sites that match the search and filters.")
       ),
       
       card(
@@ -5328,11 +6020,14 @@ ui <- page_sidebar(
         card_title("table", "Matching rows", "Click the (i) button on a row to read its notes"),
         DTOutput("table"),
         card_footer(
-          actionButton(
-            "pdf_sites",
-            "Download PDF (internal)",
-            icon = icon("file-pdf"),
-            class = "btn-outline-primary btn-sm"
+          with_tip(
+            actionButton(
+              "pdf_sites",
+              "Download PDF (internal)",
+              icon = icon("file-pdf"),
+              class = "btn-outline-primary btn-sm"
+            ),
+            "The rows above, with operator names. Internal use only - do not send to clients.", placement = "top"
           )
         )
       )
@@ -5346,9 +6041,12 @@ ui <- page_sidebar(
       
       layout_columns(
         col_widths = c(4, 4, 4),
-        kpi("yellow", "bolt", "Upcoming capacity (MW est.)", "vb_pipeline_mw"),
-        kpi("violet", "clock", "Upcoming entries in view", "vb_pipeline_entries"),
-        kpi("blue", "building", "Sites in view", "vb_pipeline_sites")
+        kpi("yellow", "bolt", "Upcoming capacity (MW est.)", "vb_pipeline_mw",
+            hint = "Sum of the MW coming available in the quarters and places in view."),
+        kpi("violet", "clock", "Upcoming entries in view", "vb_pipeline_entries",
+            hint = "One entry = one site in one quarter. A site with capacity in two quarters counts twice."),
+        kpi("blue", "building", "Sites in view", "vb_pipeline_sites",
+            hint = "Different sites (operator + market) with upcoming capacity in view.")
       ),
       
       card(
@@ -5369,17 +6067,24 @@ ui <- page_sidebar(
                    "In chronological order. Draft email asks the operator to confirm a row."),
         DTOutput("pipeline_table"),
         card_footer(
-          actionButton(
-            "pdf_pipeline",
-            "Download PDF (internal)",
-            icon = icon("file-pdf"),
-            class = "btn-outline-primary btn-sm"
+          with_tip(
+            actionButton(
+              "pdf_pipeline",
+              "Download PDF (internal)",
+              icon = icon("file-pdf"),
+              class = "btn-outline-primary btn-sm"
+            ),
+            "The rows above, with operator names. Internal use only - do not send to clients.", placement = "top"
           ),
-          actionButton(
-            "pdf_client",
-            "Download Client PDF",
-            icon = icon("file-pdf"),
-            class = "btn-outline-primary btn-sm ms-2"
+          with_tip(
+            actionButton(
+              "pdf_client",
+              "Download Client PDF",
+              icon = icon("file-pdf"),
+              class = "btn-outline-primary btn-sm ms-2"
+            ),
+            "Safe to send to clients: operator names are removed and the filters used are printed on it.",
+            placement = "top"
           )
         )
       )
@@ -5413,12 +6118,14 @@ ui <- page_sidebar(
               condition = "input.fc_scope == 'us'",
               selectizeInput("fc_state", "State", choices = NULL, multiple = TRUE,
                              options = list(placeholder = "All states",
+                                            dropdownParent = "body",
                                             plugins = list("remove_button")))
             ),
             conditionalPanel(
               condition = "input.fc_scope == 'global'",
               selectizeInput("fc_country", "Country", choices = NULL, multiple = TRUE,
                              options = list(placeholder = "All countries",
+                                            dropdownParent = "body",
                                             plugins = list("remove_button")))
             )
           )
@@ -5485,10 +6192,14 @@ ui <- page_sidebar(
       
       layout_columns(
         col_widths = c(3, 3, 3, 3),
-        kpi("yellow", "clock-rotate-left", "Sites due for a check-in", "ct_kpi_sites"),
-        kpi("violet", "building", "Operators to contact", "ct_kpi_ops"),
-        kpi("blue", "bolt", "Upcoming capacity at those sites", "ct_kpi_mw"),
-        kpi("teal", "address-book", "Due sites with no email", "ct_kpi_noemail")
+        kpi("yellow", "clock-rotate-left", "Sites due for a check-in", "ct_kpi_sites",
+            hint = "Sites whose capacity numbers have not changed in the sheet for the chosen number of days."),
+        kpi("violet", "building", "Operators to contact", "ct_kpi_ops",
+            hint = "Different operators that own at least one site due for a check-in."),
+        kpi("blue", "bolt", "Upcoming capacity at those sites", "ct_kpi_mw",
+            hint = "Upcoming MW on file at the sites due for a check-in - what is at stake if the data is stale."),
+        kpi("teal", "address-book", "Due sites with no email", "ct_kpi_noemail",
+            hint = "Sites due for a check-in with no email address in the Contacts column of the sheet.")
       ),
       
       layout_columns(
@@ -5590,6 +6301,12 @@ ui <- page_sidebar(
 # SERVER
 # ============================================================
 
+# Small note shown on a map when there is nothing to plot, so an empty map
+# reads as "no results" rather than "still loading" or "broken".
+map_empty_html <- function(msg) {
+  paste0("<div class='dc-map-empty' role='status'>", esc_html(msg), "</div>")
+}
+
 reset_view_button <- function(input_id) {
   easyButton(
     icon = "fa-globe",
@@ -5603,7 +6320,7 @@ reset_view_button <- function(input_id) {
 
 # Base map shared by all maps (data is added later through leafletProxy).
 # Two basemaps with a Map / Satellite switch in the top-right corner:
-#   "Map"       - CARTO Positron (the default every map opens on)
+#   "Map"       - CARTO Dark Matter (the default every map opens on)
 #   "Satellite" - Esri World Imagery + light place-name labels on top
 # The switch is never touched by the marker/legend proxies, so the user's
 # choice stays put while they filter and search.
@@ -5644,13 +6361,64 @@ main_server <- function(input, output, session) {
     showNotification("Loaded the latest data from SharePoint.", duration = 4)
   }
 
-  cur <- load_current()
-  raw_data <- reactiveVal(cur)
+  # An automatic import that failed is no longer silent: say so, and say
+  # that the numbers on screen are the last good ones.
+  if (!is.null(import_status$error)) {
+    last <- tryCatch(list_versions()$timestamp[1], error = function(e) NULL)
+    last <- if (length(last) == 1 && !is.na(last)) {
+      format(as.POSIXct(last), "%b %d, %Y %H:%M")
+    }
+    showNotification(
+      paste0(import_status$error, " Showing the data from the last update",
+             if (!is.null(last)) paste0(" (", last, ")"), "."),
+      type = "warning", duration = 12
+    )
+  }
+
+  raw_data <- reactiveVal(load_current())
   raw_pipeline <- reactiveVal(load_current_pipeline())
-  
+
   cap_slider_max <- reactiveVal(100)
   pipe_slider_max <- reactiveVal(100)
   refresh_trigger <- reactiveVal(0)
+
+  # ----------------------------------------------------------
+  # Stay in step with colleagues
+  #   Each browser tab keeps its own copy of the data. Before, when
+  #   one person refreshed or restored, everyone else kept looking at
+  #   the old numbers until they reloaded the page - and could then
+  #   restore the wrong version from an out-of-date history table.
+  #   Once a minute each tab compares the live version number with
+  #   the one it loaded (a cached read, so it costs nothing) and
+  #   reloads when they differ.
+  # ----------------------------------------------------------
+
+  live_version <- function() {
+    v <- tryCatch(list_versions(), error = function(e) NULL)
+    if (is.null(v) || nrow(v) == 0) 0L else as.integer(max(v$version))
+  }
+
+  seen_version <- reactiveVal(live_version())
+
+  # Single place that swaps in fresh data (refresh, restore, colleague's update)
+  reload_data <- function() {
+    raw_data(load_current())
+    raw_pipeline(load_current_pipeline())
+    refresh_trigger(isolate(refresh_trigger()) + 1)
+    seen_version(live_version())
+  }
+
+  observe({
+    invalidateLater(60 * 1000, session)
+    v <- live_version()
+    if (!identical(v, isolate(seen_version()))) {
+      reload_data()
+      showNotification(
+        "The data was just updated by a colleague. You are now seeing the latest version.",
+        duration = 8
+      )
+    }
+  })
   
   fmt <- function(x) format(round(x), big.mark = ",")
   
@@ -5793,6 +6561,13 @@ main_server <- function(input, output, session) {
     }),
     250
   )
+
+  # The MW sliders (and the number boxes next to them) report every step of a
+  # drag or every keystroke. Waiting a quarter of a second for the value to
+  # settle means maps, charts and tables redraw once, not a dozen times.
+  cap_range  <- debounce(reactive(input$capacity_filter), 250)
+  pipe_range <- debounce(reactive(input$pipeline_mw_filter), 250)
+  fc_range   <- debounce(reactive(input$fc_need), 250)
   
   apply_search <- function(df, cols) {
     term <- search_raw_d()
@@ -5874,10 +6649,22 @@ main_server <- function(input, output, session) {
     }
     
     # ---- Data Centers tab ----
-    if (identical(type, "State")) {
-      updateSelectizeInput(session, "state_filter", selected = value)
+    # States live under "US only" and countries under "Global", so picking
+    # one from the search box switches to the scope where its list is shown.
+    # (A filter set on a hidden list would be invisible to the user.)
+    d <- raw_data()
+    us_states <- unique(d$State[d$is_us & !is.na(d$State)])
+
+    if (identical(type, "State") && !value %in% us_states) {
+      # Province / state outside the US: no dropdown for it, so search the text
+      updateTextInput(session, "global_search", value = paste0('"', value, '"'))
+      return()
+    } else if (identical(type, "State")) {
+      pick_location("us", state = value)
+    } else if (identical(type, "Country") && identical(value, "United States")) {
+      pick_location("us")
     } else if (identical(type, "Country")) {
-      updateSelectizeInput(session, "country_filter", selected = value)
+      pick_location("global", country = value)
     } else if (identical(type, "City")) {
       updateSelectizeInput(session, "city_filter", selected = value)
     } else if (identical(type, "Operator")) {
@@ -5892,24 +6679,39 @@ main_server <- function(input, output, session) {
   # ----------------------------------------------------------
   
   apply_location_filter <- function(df) {
-    if (input$scope == "us") {
+    # Only the list that is on screen filters: states under "US only",
+    # countries under "Global". A leftover pick on the hidden list never applies.
+    if (identical(input$scope, "us")) {
       df <- df %>% filter(is_us)
       
       if (length(input$state_filter) > 0) {
         df <- df %>% filter(State %in% input$state_filter)
       }
       
-    } else if (length(input$state_filter) > 0 ||
-               length(input$country_filter) > 0) {
-      keep <- rep(FALSE, nrow(df))
-      
-      if (length(input$state_filter) > 0) keep <- keep | (df$State %in% input$state_filter)
-      if (length(input$country_filter) > 0) keep <- keep | (df$Country %in% input$country_filter)
-      
-      df <- df[keep, ]
+    } else if (length(input$country_filter) > 0) {
+      df <- df %>% filter(Country %in% input$country_filter)
     }
     
     df
+  }
+
+  # A state / country chosen from the search box while the other scope is
+  # showing. It is parked here, the scope is switched, and the observer below
+  # applies it when it rebuilds the lists for the new scope. (Setting the
+  # value directly would be wiped by that rebuild.)
+  loc_pending <- new.env()
+  loc_pending$state <- NULL
+  loc_pending$country <- NULL
+
+  pick_location <- function(scope, state = NULL, country = NULL) {
+    if (identical(input$scope, scope)) {
+      if (!is.null(state))   updateSelectizeInput(session, "state_filter", selected = state)
+      if (!is.null(country)) updateSelectizeInput(session, "country_filter", selected = country)
+    } else {
+      loc_pending$state <- state
+      loc_pending$country <- country
+      updateRadioButtons(session, "scope", selected = scope)
+    }
   }
   
   # ----------------------------------------------------------
@@ -5918,16 +6720,26 @@ main_server <- function(input, output, session) {
   
   observeEvent(list(raw_data(), input$scope), {
     df <- raw_data()
+    us <- identical(input$scope, "us")
+
+    # The list on screen keeps its picks (or takes one parked by the search
+    # box); the hidden list is emptied so no invisible filter is left behind.
+    state_sel   <- if (us) (loc_pending$state %||% isolate(input$state_filter)) else character(0)
+    country_sel <- if (us) character(0) else (loc_pending$country %||% isolate(input$country_filter))
+    loc_pending$state <- NULL
+    loc_pending$country <- NULL
     
     updateSelectizeInput(
       session, "state_filter",
       choices = sort(unique(df$State[df$is_us & !is.na(df$State)])),
+      selected = state_sel %||% character(0),
       server = TRUE
     )
     
     updateSelectizeInput(
       session, "country_filter",
       choices = sort(unique(df$Country[!df$is_us & !is.na(df$Country)])),
+      selected = country_sel %||% character(0),
       server = TRUE
     )
     
@@ -6123,8 +6935,9 @@ main_server <- function(input, output, session) {
     }
     
     chips <- c(
-      make("state", input$state_filter),
-      make("country", input$country_filter),
+      # only the list that applies in the current scope gets chips
+      make("state", if (identical(input$scope, "us")) input$state_filter),
+      make("country", if (!identical(input$scope, "us")) input$country_filter),
       make("city", input$city_filter),
       make("operator", input$operator_filter)
     )
@@ -6142,7 +6955,8 @@ main_server <- function(input, output, session) {
       city = "city_filter",
       operator = "operator_filter"
     )
-    
+    req(id)   # ignore anything that is not one of the four filters
+
     updateSelectizeInput(
       session, id,
       selected = setdiff(input[[id]], input$remove_chip$value)
@@ -6245,11 +7059,13 @@ main_server <- function(input, output, session) {
     df <- apply_search(df, c("Operator", "City_clean", "State", "Country",
                              "Region", "Cooling", "Notes", "Contacts"))
     
+    rng <- cap_range()
+    req(length(rng) == 2)
+
     df %>%
       filter(
         is.na(Capacity_MW_est) |
-          (Capacity_MW_est >= input$capacity_filter[1] &
-             Capacity_MW_est <= input$capacity_filter[2])
+          (Capacity_MW_est >= rng[1] & Capacity_MW_est <= rng[2])
       )
   })
   
@@ -6285,12 +7101,10 @@ main_server <- function(input, output, session) {
       df <- df %>% filter(Quarter %in% input$quarter_filter)
     }
     
-    if (length(input$pipeline_mw_filter) > 0) {
+    rng <- pipe_range()
+    if (length(rng) == 2) {
       df <- df %>%
-        filter(
-          MW_available >= input$pipeline_mw_filter[1] &
-            MW_available <= input$pipeline_mw_filter[2]
-        )
+        filter(MW_available >= rng[1] & MW_available <= rng[2])
     }
     
     apply_search(df, c("Operator", "City_clean", "State", "Country",
@@ -6662,8 +7476,9 @@ main_server <- function(input, output, session) {
   # KPI tiles
   # ==========================================================
   
-  output$vb_operators <- renderText(n_distinct(filtered()$Operator))
-  output$vb_cities <- renderText(n_distinct(filtered()$City_clean))
+  # na.rm: a row with a blank operator or city is not an extra operator / city
+  output$vb_operators <- renderText(n_distinct(filtered()$Operator, na.rm = TRUE))
+  output$vb_cities <- renderText(n_distinct(filtered()$City_clean, na.rm = TRUE))
   output$vb_capacity <- renderText(fmt(sum(filtered()$Capacity_MW_est, na.rm = TRUE)))
   
   output$vb_pipeline_entries <- renderText(nrow(filtered_pipeline()))
@@ -6701,8 +7516,16 @@ main_server <- function(input, output, session) {
   # ==========================================================
   
   output$map <- renderLeaflet({
+    # Open on the view that matches the Global / US only switch (Global by
+    # default = whole world). It used to always open on the USA.
+    us <- identical(isolate(input$scope), "us")
+
     base_leaflet() %>%
-      setView(lng = -98.5, lat = 39.5, zoom = 4) %>%
+      setView(
+        lng = if (us) -98.5 else -20,
+        lat = if (us) 39.5 else 25,
+        zoom = if (us) 4 else 2
+      ) %>%
       addEasyButton(reset_view_button("map_reset"))
   })
   
@@ -6751,6 +7574,7 @@ main_server <- function(input, output, session) {
   # Markers: heat colour + size by MW, gray = no capacity info,
   # orange = arriving in the highlight window (when highlight is on)
   observe({
+    n_in_view <- nrow(filtered())
     df <- filtered() %>% filter(!is.na(Latitude), !is.na(Longitude))
     
     keys <- upcoming_soon_keys()
@@ -6833,7 +7657,16 @@ main_server <- function(input, output, session) {
       clearMarkerClusters() %>%
       clearControls()
     
-    if (nrow(df) == 0) return()
+    if (nrow(df) == 0) {
+      proxy %>% addControl(
+        html = map_empty_html(
+          if (n_in_view == 0) "No sites match the current search and filters."
+          else "The matching sites have no map location yet."
+        ),
+        position = "bottomleft", className = ""
+      )
+      return()
+    }
     
     cap_vals <- df$Capacity_MW_est[df$has_capacity]
     min_mw <- suppressWarnings(min(cap_vals, na.rm = TRUE))
@@ -6843,7 +7676,7 @@ main_server <- function(input, output, session) {
     if (min_mw == max_mw) max_mw <- min_mw + 1
     
     pal <- colorNumeric(
-      palette = c("#DBEAFE", "#60A5FA", "#1D4ED8", "#0A1A4A"),
+      palette = c("#1E3A8A", "#3B82F6", "#22D3EE", "#E0F2FE"),
       domain = c(min_mw, max_mw),
       na.color = "#9CA3AF"
     )
@@ -6965,7 +7798,9 @@ main_server <- function(input, output, session) {
       textfont = list(color = "#CBD5E1"),
       hovertext = ~hover,
       hoverinfo = "text",
-      marker = list(color = "#3B82F6")
+      marker = list(color = ~MW,
+                    colorscale = list(c(0, "#2563EB"), c(1, "#22D3EE")),
+                    showscale = FALSE)
     ) %>%
       dark_plot(
         xaxis = list(title = NULL, gridcolor = "#1E2A3A", zeroline = FALSE,
@@ -7040,8 +7875,8 @@ main_server <- function(input, output, session) {
     span <- mw_span_txt(df$MW_lo, df$MW_hi)
     df$range_line <- ifelse(nzchar(span), paste0("Range: ", span, " MW"), "")
     
-    cols <- c("#1D4ED8", "#3B82F6", "#60A5FA", "#93C5FD", "#2DD4BF",
-              "#F59E0B", "#A78BFA", "#64748B")[seq_len(nrow(df))]
+    cols <- c("#22D3EE", "#3B82F6", "#6366F1", "#A78BFA", "#2DD4BF",
+              "#F59E0B", "#60A5FA", "#64748B")[seq_len(nrow(df))]
     
     plot_ly(
       df, labels = ~Label, values = ~MW, type = "pie", hole = 0.62,
@@ -7054,6 +7889,11 @@ main_server <- function(input, output, session) {
       dark_plot(
         showlegend = TRUE,
         legend = list(font = list(color = "#CBD5E1", size = 12)),
+        annotations = list(list(
+          text = paste0("<b>", fmt(sum(df$MW)), "</b><br><span style='font-size:11px;color:#8394AB'>MW in view</span>"),
+          x = 0.5, y = 0.5, xref = "paper", yref = "paper", showarrow = FALSE,
+          font = list(size = 24, color = "#F8FAFC", family = "Space Grotesk, Inter, sans-serif")
+        )),
         margin = list(l = 10, r = 10, t = 10, b = 10)
       )
   })
@@ -7117,7 +7957,13 @@ main_server <- function(input, output, session) {
       clearMarkers() %>%
       clearControls()
     
-    if (nrow(map_df) == 0) return()
+    if (nrow(map_df) == 0) {
+      proxy %>% addControl(
+        html = map_empty_html("No upcoming capacity matches the current search and filters."),
+        position = "bottomleft", className = ""
+      )
+      return()
+    }
     
     min_mw <- min(map_df$MW_available, na.rm = TRUE)
     max_mw <- max(map_df$MW_available, na.rm = TRUE)
@@ -7126,7 +7972,7 @@ main_server <- function(input, output, session) {
     if (!is.finite(max_mw)) max_mw <- 1
     
     pal <- colorNumeric(
-      palette = c("#DBEAFE", "#60A5FA", "#1D4ED8", "#0A1A4A"),
+      palette = c("#1E3A8A", "#3B82F6", "#22D3EE", "#E0F2FE"),
       domain = if (min_mw == max_mw) c(min_mw, min_mw + 1) else c(min_mw, max_mw),
       na.color = "#64748B"
     )
@@ -7352,7 +8198,7 @@ main_server <- function(input, output, session) {
     us <- identical(input$scope, "us")
     filters <- list(
       emp_filter("Scope", if (us) "US only" else character(0), default = "Global"),
-      emp_filter("States", input$state_filter, default = "All states"),
+      emp_filter("States", if (us) input$state_filter, default = "All states"),
       emp_filter("Countries", if (!us) input$country_filter, default = "All countries"),
       emp_filter("Cities", input$city_filter, default = "All cities"),
       emp_filter("Operators", input$operator_filter, default = "All operators"),
@@ -7370,7 +8216,8 @@ main_server <- function(input, output, session) {
   # ==========================================================
   
   output$pipeline_quarter_chart <- renderPlotly({
-    df <- filtered_pipeline()
+    # Rows without a readable quarter cannot be placed on the time axis
+    df <- filtered_pipeline() %>% filter(!is.na(Quarter_Date))
     
     if (nrow(df) == 0) {
       return(empty_plot("No upcoming capacity matches the current search and filters."))
@@ -7562,29 +8409,21 @@ main_server <- function(input, output, session) {
     # ---- Location ----
     if (us && length(states) > 0) {
       chips    <- states
-      regions  <- client_region(states, rep("United States", length(states)))
-      loc_key  <- "United States \u00b7 States"
       loc_name <- paste0("the United States (", human_list(states), ")")
       loc_line <- paste("US:", human_list(states, 3))
       file_tag <- paste(c("US", head(states, 3)), collapse = "-")
     } else if (us) {
       chips    <- "United States"
-      regions  <- "USA \u2013 Other"
-      loc_key  <- "Market"
       loc_name <- "the United States"
       loc_line <- "United States"
       file_tag <- "US"
     } else if (length(countries) > 0) {
       chips    <- countries
-      regions  <- client_region(rep(NA_character_, length(countries)), countries)
-      loc_key  <- if (length(countries) == 1) "Market" else "Markets"
       loc_name <- with_the(human_list(countries))
       loc_line <- human_list(countries, 3)
       file_tag <- paste(head(countries, 3), collapse = "-")
     } else {
       chips    <- "All markets"
-      regions  <- "Other"
-      loc_key  <- "Markets"
       loc_name <- NULL
       loc_line <- ""
       file_tag <- "Global"
@@ -7644,13 +8483,12 @@ main_server <- function(input, output, session) {
                      if (win_set) win_txt else "")
     
     list(
-      chips = chips, chip_regions = regions,
-      loc_key = loc_key, loc_name = loc_name, loc_set = loc_set,
+      chips = chips,
+      loc_name = loc_name, loc_set = loc_set,
       mw_txt = mw_txt, mw_set = mw_set,
       win_txt = win_txt, win_set = win_set,
       keyword = kw,
       regions = regions, reg_set = reg_set,
-      any_set = loc_set || reg_set || mw_set || win_set || !is.null(kw),
       footer_line = paste(footer_bits[nzchar(footer_bits)], collapse = " \u00b7 "),
       file_tag = gsub("[^A-Za-z0-9]+", "-", file_tag)
     )
@@ -7718,7 +8556,7 @@ main_server <- function(input, output, session) {
   }, ignoreNULL = FALSE)
   
   fc_results <- reactive({
-    rng <- input$fc_need
+    rng <- fc_range()
     req(length(rng) == 2, all(is.finite(rng)), input$fc_when)
     
     lo <- max(rng[1], 0.1)
@@ -7851,7 +8689,7 @@ main_server <- function(input, output, session) {
     if (!isTRUE(input$fc_near)) df <- df %>% filter(meets)
     
     switch(
-      input$fc_sort,
+      input$fc_sort %||% "Best match",
       "Most MW" = df %>% arrange(desc(MW)),
       "Lowest price" = df %>% arrange(is.na(Price), Price, desc(Score)),
       df %>% arrange(desc(Score), desc(MW))
@@ -7860,7 +8698,7 @@ main_server <- function(input, output, session) {
   
   output$fc_summary <- renderUI({
     df <- fc_results()
-    rng <- input$fc_need
+    rng <- fc_range()
     
     if (nrow(df) == 0) {
       return(div(
@@ -7877,7 +8715,8 @@ main_server <- function(input, output, session) {
       class = "fc-summary",
       tags$b(full), paste0(" of ", nrow(df), " sites with upcoming capacity can deliver at least "),
       tags$b(rng[1]), paste0(" MW by ", input$fc_when, ". Top pick: "),
-      tags$b(paste0(best$Operator, " \u2014 ", best$Market)),
+      tags$b(paste0(coalesce(best$Operator, "Unknown operator"), " \u2014 ",
+                    coalesce(best$Market, "Unknown market"))),
       paste0(" (", best$Score, "% match).")
     )
   })
@@ -7968,7 +8807,7 @@ main_server <- function(input, output, session) {
       return()
     }
     
-    pal <- colorNumeric(c("#DBEAFE", "#60A5FA", "#1D4ED8", "#0A1A4A"), domain = c(0, 100))
+    pal <- colorNumeric(c("#1E3A8A", "#3B82F6", "#22D3EE", "#E0F2FE"), domain = c(0, 100))
     mw_max <- max(df$MW, 1, na.rm = TRUE)
     
     df <- df %>%
@@ -8009,31 +8848,93 @@ main_server <- function(input, output, session) {
   
   output$refresh_status <- renderUI({
     refresh_trigger()
-    
+
     versions <- list_versions()
-    
-    if (nrow(versions) == 0) {
-      return(tags$p("No Excel refresh has been performed yet."))
+
+    locked <- if (!REFRESH_ENABLED) {
+      div(class = "dc-inline-warn", icon("lock"),
+          span("Refresh and restore are switched off on this server because no password ",
+               "has been set up yet. Ask the dashboard owner to set DC_REFRESH_PASSWORD."))
     }
-    
+
+    if (nrow(versions) == 0) {
+      return(tagList(locked, tags$p("No Excel refresh has been performed yet.")))
+    }
+
     latest <- versions %>% arrange(desc(version)) %>% slice(1)
-    
-    tags$p(
-      class = "version-note",
-      strong("Latest database update: "), latest$timestamp,
-      tags$br(),
-      "Version: ", latest$version,
-      tags$br(),
-      "Sites: ", latest$n_rows,
-      tags$br(),
-      "Upcoming entries: ", latest$n_pipeline_rows
+
+    tagList(
+      locked,
+      tags$p(
+        class = "version-note",
+        strong("Latest database update: "), latest$timestamp,
+        tags$br(),
+        "Version: ", latest$version,
+        tags$br(),
+        "Sites: ", latest$n_rows,
+        tags$br(),
+        "Upcoming entries: ", latest$n_pipeline_rows
+      )
     )
   })
-  
+
+  # ----------------------------------------------------------
+  # Password gate shared by "Refresh from DC.xlsx" and "Restore version"
+  #   - no password set on the server  -> both are switched off
+  #   - 5 wrong tries per browser session, then the page must be reloaded
+  #   - "armed" flags make a double-click on Refresh / Restore do the
+  #     job once, not twice
+  # ----------------------------------------------------------
+
+  pw_state <- new.env()
+  pw_state$tries <- 0L
+  pw_state$refresh_armed <- FALSE
+  pw_state$restore_version <- NULL
+
+  password_ok <- function(typed) {
+    if (!REFRESH_ENABLED) {
+      showNotification(
+        paste("Refresh and restore are switched off because no password has been set up",
+              "on this server. Ask the dashboard owner to set DC_REFRESH_PASSWORD."),
+        type = "error", duration = 10
+      )
+      return(FALSE)
+    }
+
+    if (pw_state$tries >= REFRESH_MAX_TRIES) {
+      showNotification("Too many wrong passwords. Reload the page to try again.",
+                       type = "error", duration = 8)
+      return(FALSE)
+    }
+
+    if (!is.character(typed) || length(typed) != 1 || !identical(typed, REFRESH_PASSWORD)) {
+      pw_state$tries <- pw_state$tries + 1L
+      left <- REFRESH_MAX_TRIES - pw_state$tries
+      showNotification(
+        paste0("Incorrect password. ",
+               if (left > 0) paste0(left, if (left == 1) " try left." else " tries left.")
+               else "No tries left - reload the page to try again."),
+        type = "error", duration = 5
+      )
+      return(FALSE)
+    }
+
+    pw_state$tries <- 0L
+    TRUE
+  }
+
   observeEvent(input$refresh_excel, {
+    if (!REFRESH_ENABLED) {
+      password_ok(NULL)   # explains why nothing happens
+      return()
+    }
+
+    pw_state$refresh_armed <- TRUE
+
     showModal(modalDialog(
       title = "Password required",
       passwordInput("refresh_pw", "Enter password to refresh from DC.xlsx"),
+      p(class = "pw-hint", "The current data is saved to version history first, so a refresh can be undone."),
       footer = tagList(
         modalButton("Cancel"),
         actionButton("confirm_refresh", "Refresh", class = "btn-primary")
@@ -8041,44 +8942,42 @@ main_server <- function(input, output, session) {
       easyClose = TRUE
     ))
   })
-  
+
   observeEvent(input$confirm_refresh, {
-    if (!identical(input$refresh_pw, REFRESH_PASSWORD)) {
-      showNotification("Incorrect password.", type = "error", duration = 5)
-      return()
-    }
-    
+    if (!isTRUE(pw_state$refresh_armed)) return()   # second click of a double-click
+    if (!password_ok(input$refresh_pw)) return()
+
+    pw_state$refresh_armed <- FALSE
     removeModal()
-    
-    if (!file.exists(MASTER_FILE)) {
-      showNotification(
-        paste0("Could not find ", MASTER_FILE,
-               ". Make sure it is in the same folder as app.R."),
-        type = "error", duration = 10
-      )
-      return()
-    }
-    
+
     tryCatch({
       withProgress(message = "Refreshing dashboard from DC.xlsx...", value = 0, {
+        # Published site: fetch the newest workbook from SharePoint first.
+        # Before, this button re-read the copy downloaded earlier, so it could
+        # "refresh" to data that was already out of date.
+        if (SP_SYNC) {
+          incProgress(0.05, detail = "Checking SharePoint for a newer workbook")
+          sp_fetch()
+        }
+
         result <- import_master_excel(
           progress_fn = function(i, n, addr) {
             incProgress(0.9 / n, detail = paste("Geocoding:", addr))
-          }
+          },
+          allow_shrink = TRUE   # a person asked for this import, so no size guard
         )
       })
-      
-      raw_data(load_current())
-      raw_pipeline(load_current_pipeline())
-      refresh_trigger(refresh_trigger() + 1)
-      
+
+      note_import_ok()
+      reload_data()
+
       showNotification(
         paste0("DC.xlsx imported: ", nrow(result$current), " sites and ",
                nrow(result$pipeline), " upcoming-capacity entries across ",
                length(result$quarters), " quarters."),
         type = "message", duration = 8
       )
-      
+
       if (nrow(result$flags) > 0) {
         showNotification(
           paste0(nrow(result$flags), " capacity ",
@@ -8089,8 +8988,8 @@ main_server <- function(input, output, session) {
       }
     }, error = function(e) {
       showNotification(
-        paste("Excel refresh failed:", conditionMessage(e)),
-        type = "error", duration = 12
+        paste("Excel refresh failed, nothing was changed:", scrub_urls(conditionMessage(e))),
+        type = "error", duration = 15
       )
     })
   })
@@ -8154,18 +9053,24 @@ main_server <- function(input, output, session) {
   # VERSION HISTORY
   # ==========================================================
   
-  output$version_table <- renderDT({
+  # The versions exactly as the table shows them. The restore dialog looks up
+  # the clicked row in this same copy, so the version restored is always the
+  # one the person clicked - even if a colleague imported a moment earlier
+  # (which moves every row down by two).
+  versions_shown <- reactive({
     refresh_trigger()
-    
-    versions <- list_versions()
-    
+    list_versions() %>% arrange(desc(version))
+  })
+
+  output$version_table <- renderDT({
+    versions <- versions_shown()
+
     if (nrow(versions) == 0) {
       return(datatable(tibble(Message = "No versions yet."), rownames = FALSE,
                        options = list(dom = "t")))
     }
-    
+
     versions %>%
-      arrange(desc(version)) %>%
       select(
         Version = version,
         Timestamp = timestamp,
@@ -8180,14 +9085,26 @@ main_server <- function(input, output, session) {
         options = list(pageLength = 10)
       )
   })
-  
+
   observeEvent(input$version_table_rows_selected, {
     sel <- input$version_table_rows_selected
     req(sel)
-    
-    versions <- list_versions() %>% arrange(desc(version))
+
+    versions <- versions_shown()
+    req(nrow(versions) >= sel)
     v <- versions$version[sel]
-    
+
+    # Clear the highlight straight away, so cancelling the dialog and clicking
+    # the same row again works.
+    DT::selectRows(DT::dataTableProxy("version_table"), NULL)
+
+    if (!REFRESH_ENABLED) {
+      password_ok(NULL)   # explains why nothing happens
+      return()
+    }
+
+    pw_state$restore_version <- v
+
     showModal(modalDialog(
       title = paste("Restore version", v, "?"),
       p(paste0(
@@ -8201,28 +9118,37 @@ main_server <- function(input, output, session) {
       ),
       easyClose = TRUE
     ))
-    
-    session$userData$pending_restore <- v
   })
-  
+
   observeEvent(input$confirm_restore, {
-    if (!identical(input$restore_pw, REFRESH_PASSWORD)) {
-      showNotification("Incorrect password.", type = "error", duration = 5)
-      return()
-    }
-    
-    v <- session$userData$pending_restore
-    req(v)
-    
-    restore_version(v)
-    
-    raw_data(load_current())
-    raw_pipeline(load_current_pipeline())
-    refresh_trigger(refresh_trigger() + 1)
-    
+    v <- pw_state$restore_version
+    if (is.null(v)) return()                       # second click of a double-click
+    if (!password_ok(input$restore_pw)) return()
+
+    pw_state$restore_version <- NULL
     removeModal()
-    
-    showNotification(paste("Restored version", v, "and set it live."), type = "message")
+
+    # restore_version() is one transaction: it either fully happens or not at all
+    ok <- tryCatch(restore_version(v), error = function(e) {
+      showNotification(
+        paste("Restore failed, nothing was changed:", scrub_urls(conditionMessage(e))),
+        type = "error", duration = 15
+      )
+      NULL
+    })
+    if (is.null(ok)) return()
+
+    reload_data()
+
+    if (isTRUE(ok)) {
+      showNotification(paste("Restored version", v, "and set it live."), type = "message")
+    } else {
+      showNotification(
+        paste0("Version ", v, " is no longer in the history (only the newest ", MAX_VERSIONS,
+               " are kept), so nothing was changed."),
+        type = "warning", duration = 10
+      )
+    }
   })
 }
 
@@ -8233,12 +9159,21 @@ main_server <- function(input, output, session) {
 # Nothing in main_server (data, maps, tables, downloads) runs until sign-in succeeds
 server <- function(input, output, session) {
   host <- isolate(session$clientData$url_hostname) %||% ""
-  is_local <- host %in% c("localhost", "127.0.0.1", "::1", "[::1]")
+  # The host name above is reported by the browser, so it could be faked.
+  # The address the connection really came from is known to the server
+  # itself and cannot be: sign-in is skipped only when BOTH say "this Mac".
+  addr <- tryCatch(session$request$REMOTE_ADDR, error = function(e) NULL) %||% ""
+  is_local <- host %in% c("localhost", "127.0.0.1", "::1", "[::1]") &&
+    addr %in% c("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
   if (DEV_SKIP_SIGNIN && is_local) {
     # Local testing on this Mac only (see DEV_SKIP_SIGNIN near the top)
     main_server(input, output, session)
   } else {
+    if (DEV_SKIP_SIGNIN) {
+      cat("DEV MODE not applied (host '", host, "', address '", addr,
+          "' is not this computer): Microsoft sign-in required.\n", sep = "")
+    }
     # Everyone else, including the published site, must sign in.
     # (If the skip variable were ever set on a server, the sign-in screen
     # is hidden but nothing loads: it fails closed, never open.)
