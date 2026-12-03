@@ -5292,6 +5292,55 @@ table.dataTable td.dt-right { font-family: var(--font-num); font-weight: 500; le
 @media (prefers-reduced-motion: reduce) {
   .kpi, .tab-pane.active, .pill .live-dot { animation: none !important; }
 }
+
+/* ---------- Animated + 3D ---------- */
+/* "Arriving soon" markers send out a ring (matched by their amber fill) */
+.leaflet-overlay-pane path.leaflet-interactive[fill="#F59E0B"] {
+  stroke: #F59E0B; animation: soonRing 2.2s cubic-bezier(.2,.6,.3,1) infinite;
+  filter: drop-shadow(0 0 8px rgba(245,158,11,.8));
+}
+@keyframes soonRing {
+  0%   { stroke-width: 1.5px; stroke-opacity: .95; }
+  100% { stroke-width: 22px;  stroke-opacity: 0; }
+}
+
+/* Globe card */
+.globe-card .card-body { padding: 0 !important; position: relative; overflow: hidden;
+  background: radial-gradient(circle at 50% 52%, rgba(34,211,238,.10), rgba(59,130,246,.05) 38%, transparent 62%) !important; }
+.globe-card .card-body::before {                 /* star field */
+  content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .55;
+  background-image:
+    radial-gradient(1px 1px at 12% 18%, #fff, transparent), radial-gradient(1px 1px at 78% 12%, #cfe8ff, transparent),
+    radial-gradient(1.2px 1.2px at 30% 82%, #fff, transparent), radial-gradient(1px 1px at 88% 70%, #cfe8ff, transparent),
+    radial-gradient(1px 1px at 55% 8%, #fff, transparent), radial-gradient(1px 1px at 6% 60%, #cfe8ff, transparent),
+    radial-gradient(1.2px 1.2px at 66% 90%, #fff, transparent), radial-gradient(1px 1px at 93% 38%, #fff, transparent);
+  animation: twinkle 5s ease-in-out infinite alternate;
+}
+@keyframes twinkle { from { opacity: .25; } to { opacity: .7; } }
+.globe-card #globe_chart { cursor: grab; position: relative; z-index: 1; }
+.globe-card #globe_chart:active { cursor: grabbing; }
+.globe-card .geo .bg { fill: transparent !important; }
+.globe-card .main-svg { overflow: visible !important; }
+.globe-card .globe-hint {
+  position: absolute; left: 16px; bottom: 12px; z-index: 2; pointer-events: none;
+  font-size: 12px; color: #8FA3BB; display: flex; align-items: center; gap: 8px;
+}
+.globe-card .globe-hint i { width: 8px; height: 8px; border-radius: 50%; background: #22D3EE; box-shadow: 0 0 10px #22D3EE; animation: livePulse 2.6s ease-out infinite; }
+
+/* 3D tilt + glare on hero KPIs and match cards (driven by the script below) */
+.kpi, .fc-card { transform-style: preserve-3d; will-change: transform; transition: transform .18s ease-out, box-shadow .35s var(--ease) !important; }
+.kpi::before {
+  display: block !important; content: ""; position: absolute; inset: 0; width: auto !important; border-radius: inherit; pointer-events: none;
+  background: radial-gradient(260px 200px at var(--gx, 50%) var(--gy, 0%), rgba(255,255,255,.13), transparent 62%);
+  opacity: 0; transition: opacity .25s ease;
+}
+.kpi:hover::before { opacity: 1; }
+.kpi .kpi-icon { transform: translateZ(40px); }
+.kpi .kpi-value { transform: translateZ(26px); }
+.kpi .kpi-label { transform: translateZ(12px); }
+@media (prefers-reduced-motion: reduce) {
+  .leaflet-overlay-pane path.leaflet-interactive[fill="#F59E0B"], .globe-card .card-body::before { animation: none !important; }
+}
 @media (max-width: 768px) {
   .kpi-value { font-size: 32px !important; }
   .kpi-icon { width: 46px !important; height: 46px !important; }
@@ -5339,6 +5388,42 @@ $(function() {
   function scan() { document.querySelectorAll('.kpi-value .shiny-text-output').forEach(watch); }
   scan();
   new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
+});
+
+// Globe: slow auto-rotate; pauses while the pointer is over it or dragging.
+$(function() {
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var paused = false, resumeAt = 0, last = 0;
+  $(document)
+    .on('mouseenter', '#globe_chart', function() { paused = true; })
+    .on('mouseleave', '#globe_chart', function() { resumeAt = Date.now() + 1800; paused = false; })
+    .on('mousedown touchstart', '#globe_chart', function() { paused = true; });
+  function tick(ts) {
+    var el = document.getElementById('globe_chart');
+    if (!reduce && !paused && Date.now() > resumeAt && !document.hidden && el && el.offsetParent !== null &&
+        el.layout && el.layout.geo && el.layout.geo.projection && window.Plotly && ts - last > 45) {
+      last = ts;
+      var rot = el.layout.geo.projection.rotation || {};
+      Plotly.relayout(el, { 'geo.projection.rotation.lon': ((rot.lon || 0) + 0.32 + 540) % 360 - 180 });
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+});
+
+// 3D tilt with a moving highlight on KPI tiles and match cards.
+$(function() {
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  if (window.matchMedia && window.matchMedia('(hover: none)').matches) return;
+  $(document)
+    .on('mousemove', '.kpi, .fc-card', function(e) {
+      var r = this.getBoundingClientRect();
+      var x = (e.clientX - r.left) / r.width - 0.5, y = (e.clientY - r.top) / r.height - 0.5;
+      this.style.transform = 'perspective(900px) rotateY(' + (x * 9) + 'deg) rotateX(' + (-y * 7) + 'deg) translateY(-3px)';
+      this.style.setProperty('--gx', ((x + 0.5) * 100) + '%');
+      this.style.setProperty('--gy', ((y + 0.5) * 100) + '%');
+    })
+    .on('mouseleave', '.kpi, .fc-card', function() { this.style.transform = ''; });
 });
 )---"
 
@@ -5988,11 +6073,21 @@ ui <- page_sidebar(
             hint = "Different cities / markets among the sites that match the search and filters.")
       ),
       
-      card(
-        full_screen = TRUE,
-        card_title("earth-americas", "Map of total capacity",
-                   "Bigger, darker dots = more MW. Hover or click a dot for details."),
-        leafletOutput("map", height = 520)
+      layout_columns(
+        col_widths = c(5, 7),
+        card(
+          class = "globe-card",
+          full_screen = TRUE,
+          card_title("globe", "Global view", "Drag to rotate. Dot size = MW"),
+          plotlyOutput("globe_chart", height = "520px"),
+          div(class = "globe-hint", tags$i(), "Slowly rotating. Hover to pause.")
+        ),
+        card(
+          full_screen = TRUE,
+          card_title("earth-americas", "Map of total capacity",
+                     "Bigger, brighter dots = more MW. Hover or click a dot for details."),
+          leafletOutput("map", height = 520)
+        )
       ),
       
       layout_columns(
@@ -7760,6 +7855,59 @@ main_server <- function(input, output, session) {
   # ==========================================================
   # DATA CENTERS CHARTS
   # ==========================================================
+  
+  # ---- 3D globe: one dot per location, sized and coloured by MW ----
+  output$globe_chart <- renderPlotly({
+    df <- filtered() %>%
+      filter(!is.na(Latitude), !is.na(Longitude), !is.na(Capacity_MW_est), Capacity_MW_est > 0) %>%
+      group_by(Latitude, Longitude) %>%
+      summarise(
+        MW = sum(Capacity_MW_est, na.rm = TRUE),
+        Sites = n(),
+        Operators = n_distinct(Operator, na.rm = TRUE),
+        Place = paste(na.omit(unique(c(first(City_clean), first(Country)))), collapse = ", "),
+        .groups = "drop"
+      )
+    
+    if (nrow(df) == 0) return(empty_plot("No capacity matches the current search and filters."))
+    
+    mw_max <- max(df$MW, 1)
+    df <- df %>%
+      mutate(
+        dot = 7 + 20 * sqrt(MW / mw_max),
+        hover = paste0(
+          "<b>", Place, "</b><br>", fmt(MW), " MW est.<br>",
+          Sites, if_else(Sites == 1L, " site", " sites"), " / ",
+          Operators, if_else(Operators == 1L, " operator", " operators")
+        )
+      )
+    
+    axis_grid <- list(showgrid = TRUE, gridcolor = "rgba(148,163,184,0.10)", gridwidth = 0.5, dtick = 30)
+    
+    plot_ly(
+      df, type = "scattergeo", mode = "markers",
+      lat = ~Latitude, lon = ~Longitude, text = ~hover, hoverinfo = "text",
+      marker = list(
+        size = ~dot, sizemode = "diameter", color = ~MW,
+        colorscale = list(c(0, "#1E3A8A"), c(0.5, "#22D3EE"), c(1, "#E0F2FE")),
+        opacity = 0.92, line = list(color = "rgba(255,255,255,0.75)", width = 1)
+      )
+    ) %>%
+      dark_plot(
+        geo = list(
+          projection = list(type = "orthographic",
+                            rotation = list(lon = df$Longitude[which.max(df$MW)], lat = 22, roll = 0)),
+          showland = TRUE, landcolor = "#13202F",
+          showocean = TRUE, oceancolor = "#070C14",
+          showcountries = TRUE, countrycolor = "rgba(148,163,184,0.28)",
+          showcoastlines = TRUE, coastlinecolor = "rgba(125,211,252,0.45)", coastlinewidth = 0.8,
+          showlakes = FALSE, showframe = FALSE, bgcolor = "rgba(0,0,0,0)",
+          lonaxis = axis_grid, lataxis = axis_grid
+        ),
+        margin = list(l = 0, r = 0, t = 0, b = 0),
+        showlegend = FALSE
+      )
+  })
   
   output$top_operators_chart <- renderPlotly({
     df <- filtered() %>%
