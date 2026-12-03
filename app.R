@@ -6149,6 +6149,254 @@ VIZ3D_JS <- r"---(
 
 )---"
 
+BBSPLASH_CSS <- r"---(
+/* ---------- Launch animation ---------- */
+html.bb-splash-on { background: #060A10 !important; }
+html.bb-splash-on, html.bb-splash-on body { overflow: hidden !important; }
+html.bb-splash-on body > *:not(#bb-splash) { visibility: hidden !important; }
+html.bb-splash-on #bb-splash { display: flex !important; visibility: visible !important; }
+#bb-splash {
+  position: fixed; inset: 0; z-index: 2147483000; display: flex; align-items: center; justify-content: center;
+  background: #060A10; cursor: pointer; opacity: 1;
+}
+#bb-splash .bbs-glow {
+  position: absolute; inset: 0; pointer-events: none;
+  background:
+    radial-gradient(620px 340px at 50% 50%, rgba(34,211,238,.13), transparent 70%),
+    radial-gradient(900px 480px at 50% 62%, rgba(59,130,246,.10), transparent 72%);
+  opacity: 0; animation: bbsGlow 1.6s ease-out .1s forwards;
+}
+@keyframes bbsGlow { to { opacity: 1; } }
+#bb-splash .bbs-stage { position: relative; display: none; flex-direction: column; align-items: center; }
+#bb-splash.bbs-ready .bbs-stage { display: flex; }
+@keyframes bbsSweep { to { transform: translateX(120%); } }
+@keyframes bbsDraw { to { stroke-dashoffset: 0; } }
+@keyframes bbsPop { from { opacity: 0; } to { opacity: 1; } }
+#bb-splash .bbs-hello {
+  position: relative; min-height: 30px; font: 600 22px/30px 'Sora', 'Inter', system-ui, sans-serif; color: #EAF2FF; letter-spacing: .005em;
+  text-shadow: 0 0 24px rgba(34,211,238,.35); opacity: 0; transform: translateY(8px);
+}
+#bb-splash .bbs-hello-on { animation: bbsHello .75s cubic-bezier(.2,.75,.2,1) forwards; }
+@keyframes bbsHello { to { opacity: 1; transform: none; } }
+#bb-splash .bbs-tag {
+  margin-top: 8px; position: relative; font: 500 13px/1 'Sora', 'Inter', system-ui, sans-serif; letter-spacing: .18em; text-indent: .18em;
+  color: #8FA3BB; opacity: 0; transform: translateY(6px);
+}
+#bb-splash.bbs-show .bbs-tag { animation: bbsTag .7s ease-out .55s forwards; }
+@keyframes bbsTag { to { opacity: 1; transform: none; } }
+#bb-splash .bbs-skip { position: absolute; bottom: 22px; left: 0; right: 0; text-align: center; font: 12px Inter, system-ui, sans-serif; color: #5B6B80; opacity: 0; animation: bbsPop .6s ease-out 1.2s forwards; }
+#bb-splash.bbs-out { animation: bbsOut .65s ease-in forwards; }
+#bb-splash.bbs-out-fast { animation: bbsOut .25s ease-in forwards; }
+@keyframes bbsOut { to { opacity: 0; transform: scale(1.04); } }
+#bb-splash.bbs-reduce .bbs-tag, #bb-splash.bbs-reduce .bbs-skip, #bb-splash.bbs-reduce .bbs-hello-on { opacity: 1; animation: none; transform: none; }
+
+#bb-splash .bbs-cv { display: block; }
+)---"
+
+BBSPLASH_JS <- r"---(
+// ByteBridge launch animation, built from the real logo file.
+// The logo is cut into its own pieces (each bar of the icon, each letter of the wordmark) and the pieces
+// animate in: bars charge up from the bottom and release bits, letters rise into place, light sweeps across,
+// the bars give one wave, then the page fades in. Click or press any key to skip.
+(function() {
+  'use strict';
+  if (window.BB_SKIP) return;
+  var root = document.documentElement;
+  var reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  var el, finished = false, showOn = false, helloText = null, helloAt = null, t0 = 0, endAt = 0;
+  var gated = !!window.BB_GATED;
+
+  // Greeting: the server sends the first name once sign-in has been verified
+  function revealHello() {
+    if (!el || !helloText || !showOn || helloAt !== null) return;
+    var h = el.querySelector('.bbs-hello'); if (!h) return;
+    h.textContent = helloText; h.classList.add('bbs-hello-on'); helloAt = performance.now();
+  }
+  function listen() {
+    var n = 0, iv = setInterval(function() {
+      if (window.Shiny && Shiny.addCustomMessageHandler) {
+        clearInterval(iv);
+        Shiny.addCustomMessageHandler('bbWelcome', function(m) {
+          helloText = (m && m.name) ? 'Welcome, ' + m.name : 'Welcome'; revealHello();
+        });
+      } else if (++n > 100) clearInterval(iv);
+    }, 50);
+  }
+  listen();
+  // Leave once the animation has played, the sign-in cover is gone and the greeting has been read
+  function scheduleFinish(minMs) {
+    (function check() {
+      if (finished) return;
+      var now = performance.now(), t = now - t0, c = document.getElementById('entra_cover');
+      var coverGone = !gated || !c || c.classList.contains('entra-hidden');
+      var greeted = helloAt !== null ? now - helloAt >= 1500 : t > minMs + (gated ? 2500 : 0);
+      if (t >= minMs && ((coverGone && greeted) || t > minMs + 5000)) finish(false); else setTimeout(check, 100);
+    })();
+  }
+  function finish(fast) {
+    if (finished) return; finished = true;
+    if (!el) { root.classList.remove('bb-splash-on'); return; }
+    el.classList.add(fast ? 'bbs-out-fast' : 'bbs-out');
+    setTimeout(function() {
+      root.classList.remove('bb-splash-on');
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    }, fast ? 280 : 750);
+  }
+  function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+  function outCubic(t) { return 1 - Math.pow(1 - t, 3); }
+  function outQuart(t) { return 1 - Math.pow(1 - t, 4); }
+  function outBack(t) { var c1 = 1.5, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); }
+  function prog(t, start, dur) { return clamp((t - start) / dur, 0, 1); }
+
+  function build() {
+    el = document.createElement('div');
+    el.id = 'bb-splash'; el.setAttribute('aria-hidden', 'true');
+    el.innerHTML =
+      '<div class="bbs-glow"></div>' +
+      '<div class="bbs-stage"><canvas class="bbs-cv"></canvas><div class="bbs-hello"></div><div class="bbs-tag">Data Center Capacity</div></div>' +
+      '<div class="bbs-skip">Click to skip</div>';
+    document.body.insertBefore(el, document.body.firstChild);
+    el.addEventListener('click', function() { finish(true); });
+    document.addEventListener('keydown', function() { finish(true); }, { once: true });
+    var img = new Image(), tries = ['logo-header.png', 'logo.png'], ti = 0;
+    img.onerror = function() { ti++; if (ti < tries.length) img.src = tries[ti]; else finish(true); };
+    img.onload = function() { if (img.naturalWidth) { try { start(img); } catch (e) { finish(true); } } };
+    img.src = tries[0];
+  }
+
+  // Cut the logo into pieces by finding empty pixel columns
+  function slice(data, w, h) {
+    var occ = new Uint8Array(w), x, y;
+    for (x = 0; x < w; x++) for (y = 0; y < h; y++) if (data[(y * w + x) * 4 + 3] > 40) { occ[x] = 1; break; }
+    var runs = [], x0 = -1;
+    for (x = 0; x <= w; x++) {
+      if (x < w && occ[x]) { if (x0 < 0) x0 = x; }
+      else if (x0 >= 0) { runs.push({ x0: x0, x1: x - 1 }); x0 = -1; }
+    }
+    // icon / wordmark boundary = widest gap within the left 45% of the logo
+    var best = -1, gap = 0;
+    for (var i = 0; i + 1 < runs.length; i++) {
+      if (runs[i + 1].x0 > w * 0.45) break;
+      var g = runs[i + 1].x0 - runs[i].x1;
+      if (g > gap) { gap = g; best = i; }
+    }
+    runs.forEach(function(r, i) {
+      r.icon = best >= 0 && i <= best;
+      var top = h, bot = 0, R = 0, G = 0, B = 0, n = 0;
+      for (var xx = r.x0; xx <= r.x1; xx++) for (var yy = 0; yy < h; yy++) {
+        var p = (yy * w + xx) * 4;
+        if (data[p + 3] > 40) {
+          if (yy < top) top = yy; if (yy > bot) bot = yy;
+          if (n % 7 === 0) { R += data[p]; G += data[p + 1]; B += data[p + 2]; }
+          n++;
+        }
+      }
+      var m = Math.max(1, Math.ceil(n / 7));
+      r.top = top; r.bot = bot; r.col = [Math.round(R / m), Math.round(G / m), Math.round(B / m)];
+    });
+    return runs;
+  }
+
+  function start(img) {
+    var W = Math.min(580, Math.round(window.innerWidth * 0.66)), H = Math.round(W * img.naturalHeight / img.naturalWidth);
+    var PX = 36, PY = 70, DPR = Math.min(window.devicePixelRatio || 1, 2);
+    var stage = el.querySelector('.bbs-stage'), cv = el.querySelector('.bbs-cv'), ctx = cv.getContext('2d');
+    stage.style.width = (W + PX * 2) + 'px';
+    cv.width = Math.round((W + PX * 2) * DPR); cv.height = Math.round((H + PY * 2) * DPR);
+    cv.style.width = (W + PX * 2) + 'px'; cv.style.height = (H + PY * 2) + 'px';
+    el.querySelector('.bbs-hello').style.marginTop = (14 - PY) + 'px';
+    var lw = Math.round(W * DPR), lh = Math.round(H * DPR), ox = Math.round(PX * DPR), oy = Math.round(PY * DPR);
+    var off = document.createElement('canvas'); off.width = lw; off.height = lh;
+    var octx = off.getContext('2d', { willReadFrequently: true });
+    octx.drawImage(img, 0, 0, lw, lh);
+    var data = octx.getImageData(0, 0, lw, lh).data;
+    var segs = slice(data, lw, lh), nIcon = 0, nWord = 0;
+    segs.forEach(function(s) { if (s.icon) s.k = nIcon++; else s.k = nWord++; });
+    el.classList.add('bbs-ready');
+
+    if (reduce) {
+      ctx.drawImage(off, ox, oy); el.classList.add('bbs-show', 'bbs-reduce'); showOn = true; t0 = performance.now(); revealHello();
+      scheduleFinish(1000); return;
+    }
+
+    // timeline (ms)
+    segs.forEach(function(s) {
+      if (s.icon) { s.t0 = 140 + s.k * 85; s.dur = 800; }
+      else { s.t0 = 620 + s.k * 58; s.dur = 650; }
+    });
+    var doneAll = 0; segs.forEach(function(s) { doneAll = Math.max(doneAll, s.t0 + s.dur); });
+    var SWEEP = doneAll - 150, WAVE = doneAll + 250, END = doneAll + 1700;
+    var bits = [], shown = false; t0 = performance.now();
+    el.classList.add('bbs-go');
+
+    (function frame(now) {
+      if (finished) return;
+      var t = now - t0, i, s;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, cv.width, cv.height);
+      ctx.globalCompositeOperation = 'source-over';
+      for (i = 0; i < segs.length; i++) {
+        s = segs[i];
+        var sw = s.x1 - s.x0 + 1, sh = lh, p = prog(t, s.t0, s.dur);
+        if (p <= 0) continue;
+        if (s.icon) {
+          // bar charges up from the floor, glowing while it fills, then gives one wave
+          var fill = outCubic(p), hh = Math.max(1, Math.round((s.bot - s.top + 1) * fill));
+          var wv = prog(t, WAVE + s.k * 75, 520), lift = Math.sin(wv * Math.PI) * 0.09 * (s.bot - s.top + 1);
+          ctx.save();
+          ctx.shadowColor = 'rgba(' + s.col[0] + ',' + s.col[1] + ',' + s.col[2] + ',0.9)';
+          ctx.shadowBlur = (p < 1 ? 26 : 8 + 14 * Math.sin(wv * Math.PI)) * DPR;
+          ctx.drawImage(off, s.x0, s.bot + 1 - hh, sw, hh, ox + s.x0, oy + s.bot + 1 - hh - lift, sw, hh + lift * 0.0);
+          ctx.restore();
+          if (p >= 1 && !s.burst) {
+            s.burst = true;
+            for (var b = 0; b < 8; b++) bits.push({ x: ox + s.x0 + Math.random() * sw, y: oy + s.top, vx: (Math.random() - 0.5) * 30 * DPR,
+              vy: -(40 + Math.random() * 90) * DPR, born: t, life: 650 + Math.random() * 500, sz: (2 + Math.random() * 2.2) * DPR, col: s.col });
+          }
+        } else {
+          // letter rises into place
+          var a = outQuart(p), dy = (1 - outBack(p)) * -lh * 0.28 * -1, sc = 0.9 + 0.1 * outCubic(p);
+          ctx.save(); ctx.globalAlpha = clamp(p * 1.6, 0, 1);
+          var cx = ox + (s.x0 + s.x1) / 2, cy = oy + lh * 0.7;
+          ctx.translate(cx, cy + (1 - a) * lh * 0.3); ctx.scale(sc, sc); ctx.translate(-cx, -cy);
+          ctx.drawImage(off, s.x0, 0, sw, sh, ox + s.x0, oy, sw, sh);
+          ctx.restore();
+        }
+      }
+      // bits released by the bars
+      for (i = bits.length - 1; i >= 0; i--) {
+        var q = bits[i], age = t - q.born;
+        if (age > q.life) { bits.splice(i, 1); continue; }
+        var u = age / q.life, px = q.x + q.vx * age / 1000, py = q.y + q.vy * age / 1000 * (1 - 0.35 * u);
+        ctx.fillStyle = 'rgba(' + q.col[0] + ',' + q.col[1] + ',' + q.col[2] + ',' + (0.9 * (1 - u)).toFixed(3) + ')';
+        ctx.fillRect(px, py, q.sz, q.sz);
+      }
+      // light sweep, only over logo pixels
+      var sp = prog(t, SWEEP, 950);
+      if (sp > 0 && sp < 1) {
+        var gx = ox + (-0.25 + 1.5 * outCubic(sp)) * lw, gr = ctx.createLinearGradient(gx - lw * 0.14, 0, gx + lw * 0.14, 0);
+        gr.addColorStop(0, 'rgba(255,255,255,0)'); gr.addColorStop(0.5, 'rgba(255,255,255,0.65)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.globalCompositeOperation = 'source-atop'; ctx.fillStyle = gr; ctx.fillRect(0, 0, cv.width, cv.height);
+        ctx.globalCompositeOperation = 'source-over';
+      }
+      if (!shown && t > doneAll - 250) { shown = true; showOn = true; el.classList.add('bbs-show'); revealHello(); }
+      requestAnimationFrame(frame);
+    })(t0);
+    scheduleFinish(END);
+  }
+
+  // safety: never leave the cover up if something goes wrong
+  setTimeout(function() { finish(true); }, gated ? 16000 : 9000);
+  var built = false, mo = null;
+  function go() { if (built || !document.body) return; built = true; if (mo) mo.disconnect(); build(); }
+  if (document.body) { go(); }
+  else {
+    if (window.MutationObserver) { mo = new MutationObserver(go); mo.observe(root, { childList: true }); }
+    document.addEventListener('DOMContentLoaded', go);
+  }
+})();
+)---"
+
 UX_JS <- r"---(
 $(function() {
   // Dropdown lists are attached to the page itself, so the sidebar cannot clip them.
@@ -6572,6 +6820,15 @@ ui <- page_sidebar(
   ),
   
   tags$head(
+    # Launch animation: cover the page at once, before anything else paints
+    # Play the launch animation on the way back from Microsoft sign-in (the first page load is
+    # redirected to Microsoft within a moment, so animating it would only get cut off)
+    tags$script(HTML(paste0(
+      "window.BB_GATED = ", tolower(as.character(!DEV_SKIP_SIGNIN)), ";",
+      "(function(){ var q = location.search || ''; try { q = window.top.location.search || q; } catch (e) {}",
+      " if (!window.BB_GATED || /[?&](code|error)=/.test(q)) document.documentElement.classList.add('bb-splash-on');",
+      " else window.BB_SKIP = true; })();"))),
+    tags$style(HTML(BBSPLASH_CSS)),
     tags$style(HTML(APP_CSS)),
     tags$style(HTML(FIND_CSS)),
     tags$style(HTML(TIMELINE_CSS)),
@@ -6587,7 +6844,8 @@ ui <- page_sidebar(
     tags$style(HTML(ELEVATE_CSS)),
     tags$script(HTML(ELEVATE_JS)),
     tags$style(HTML(VIZ3D_CSS)),
-    tags$script(HTML(VIZ3D_JS))
+    tags$script(HTML(VIZ3D_JS)),
+    tags$script(HTML(BBSPLASH_JS))
   ),
   
   # Spinners while outputs recalculate (needs bslib 0.7+, skipped otherwise)
@@ -7189,7 +7447,21 @@ base_leaflet <- function(...) {
     setMaxBounds(lng1 = -180, lat1 = -85, lng2 = 180, lat2 = 85)
 }
 
+# First name for the welcome line, from the Microsoft display name ("First Last" or "Last, First")
+bb_first_name <- function(claims) {
+  nm <- if (is.null(claims)) "" else as.character(claims[["name"]] %||% "")[1]
+  nm <- trimws(nm)
+  if (is.na(nm) || !nzchar(nm) || grepl("@", nm, fixed = TRUE)) return("")
+  if (grepl(",", nm, fixed = TRUE)) nm <- trimws(sub("^[^,]*,", "", nm))
+  first <- strsplit(nm, "\\s+")[[1]][1]
+  if (is.na(first) || !nzchar(first) || nchar(first) > 24) return("")
+  first
+}
+
 main_server <- function(input, output, session) {
+
+  # Greeting on the launch animation (shown only if the animation is still playing)
+  session$sendCustomMessage("bbWelcome", list(name = bb_first_name(session$userData$user)))
 
   # Published site: pick up SharePoint edits made since the last visitor
   if (sp_sync()) {
@@ -8627,6 +8899,7 @@ main_server <- function(input, output, session) {
   
   # ---- Same globe for the Upcoming Capacity tab: MW arriving, amber ----
   output$pipeline_globe <- renderPlotly({
+    tryCatch({
     df <- pipeline_map_df()
     if (nrow(df) == 0) return(empty_plot("No upcoming capacity matches the current search and filters."))
     
@@ -8652,6 +8925,7 @@ main_server <- function(input, output, session) {
       df$Operators, if_else(df$Operators == 1L, " operator", " operators")
     )
     globe_plot(df, GLOBE_SCALE_AMBER)
+    }, error = function(e) empty_plot(paste("Globe could not be drawn:", conditionMessage(e))))
   })
   
   # ---- Top operators: animated 3D bars ----
