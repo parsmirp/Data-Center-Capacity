@@ -3871,6 +3871,73 @@ empty_plot <- function(msg) {
     )
 }
 
+
+# ---- Globe shared by both tabs: one dot per place, sized and coloured by MW ----
+# df needs: Latitude, Longitude, MW, hover
+GLOBE_SCALE_CYAN  <- list(c(0, "#1E3A8A"), c(0.5, "#22D3EE"), c(1, "#E0F2FE"))
+GLOBE_SCALE_AMBER <- list(c(0, "#B45309"), c(0.5, "#F59E0B"), c(1, "#FEF3C7"))
+
+globe_plot <- function(df, colorscale) {
+  mw_max <- max(df$MW, 1)
+  df$dot <- 7 + 20 * sqrt(df$MW / mw_max)
+  axis_grid <- list(showgrid = TRUE, gridcolor = "rgba(148,163,184,0.10)", gridwidth = 0.5, dtick = 30)
+  
+  plot_ly(
+    df, type = "scattergeo", mode = "markers",
+    lat = ~Latitude, lon = ~Longitude, text = ~hover, hoverinfo = "text",
+    marker = list(
+      size = ~dot, sizemode = "diameter", color = ~MW,
+      colorscale = colorscale,
+      opacity = 0.92, line = list(color = "rgba(255,255,255,0.75)", width = 1)
+    )
+  ) %>%
+    dark_plot(
+      geo = list(
+        projection = list(type = "orthographic",
+                          rotation = list(lon = df$Longitude[which.max(df$MW)], lat = 22, roll = 0)),
+        showland = TRUE, landcolor = "#13202F",
+        showocean = TRUE, oceancolor = "#070C14",
+        showcountries = TRUE, countrycolor = "rgba(148,163,184,0.28)",
+        showcoastlines = TRUE, coastlinecolor = "rgba(125,211,252,0.45)", coastlinewidth = 0.8,
+        showlakes = FALSE, showframe = FALSE, bgcolor = "rgba(0,0,0,0)",
+        lonaxis = axis_grid, lataxis = axis_grid
+      ),
+      margin = list(l = 0, r = 0, t = 0, b = 0),
+      showlegend = FALSE
+    )
+}
+
+# ---- Animated 3D charts: drawn in the browser by VIZ3D_JS, fed through custom messages ----
+send_bars3d <- function(session, id, labels = character(0), values = numeric(0), vlabels = NULL,
+                        tips = character(0), empty = NULL) {
+  session$sendCustomMessage("dcBars3d", list(
+    id = id, empty = empty,
+    labels = as.list(as.character(labels)), values = as.list(as.numeric(values)),
+    vlabels = as.list(as.character(if (is.null(vlabels)) values else vlabels)),
+    tips = as.list(as.character(tips))
+  ))
+}
+
+send_donut3d <- function(session, id, labels = character(0), values = numeric(0), tips = character(0),
+                         center_value = "", center_label = "", empty = NULL) {
+  session$sendCustomMessage("dcDonut3d", list(
+    id = id, empty = empty, center_value = center_value, center_label = center_label,
+    labels = as.list(as.character(labels)), values = as.list(as.numeric(values)),
+    tips = as.list(as.character(tips))
+  ))
+}
+
+send_runway <- function(session, id, quarters = character(0), rows = character(0), r = integer(0),
+                        c = integer(0), mw = numeric(0), tips = character(0), cum = numeric(0),
+                        other_row = -1L, empty = NULL) {
+  session$sendCustomMessage("dcRunway", list(
+    id = id, empty = empty, other_row = other_row,
+    quarters = as.list(as.character(quarters)), rows = as.list(as.character(rows)),
+    r = as.list(as.integer(r)), c = as.list(as.integer(c)), mw = as.list(as.numeric(mw)),
+    tip = as.list(as.character(tips)), cum = as.list(as.numeric(cum))
+  ))
+}
+
 # "Draft email" button that opens the Contact tab composer for an operator.
 # popup = TRUE gives the light style used inside Leaflet popups.
 # site = site key (site_key_of()): that site is ticked and highlighted in the composer.
@@ -5024,7 +5091,7 @@ ELEVATE_CSS <- r"---(
   --cyan: #22D3EE;
   --glow-blue: rgba(59,130,246,.45);
   --glow-cyan: rgba(34,211,238,.40);
-  --font-num: 'Space Grotesk', 'Inter', system-ui, sans-serif;
+  --font-num: 'Sora', 'Inter', system-ui, sans-serif;
   --ease: cubic-bezier(.2,.75,.2,1);
 }
 
@@ -5317,8 +5384,8 @@ table.dataTable td.dt-right { font-family: var(--font-num); font-weight: 500; le
   animation: twinkle 5s ease-in-out infinite alternate;
 }
 @keyframes twinkle { from { opacity: .25; } to { opacity: .7; } }
-.globe-card #globe_chart { cursor: grab; position: relative; z-index: 1; }
-.globe-card #globe_chart:active { cursor: grabbing; }
+.globe-card .plotly { cursor: grab; position: relative; z-index: 1; }
+.globe-card .plotly:active { cursor: grabbing; }
 .globe-card .geo .bg { fill: transparent !important; }
 .globe-card .main-svg { overflow: visible !important; }
 .globe-card .globe-hint {
@@ -5390,21 +5457,28 @@ $(function() {
   new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
 });
 
-// Globe: slow auto-rotate; pauses while the pointer is over it or dragging.
+// Globes: slow auto-rotate; each one pauses while the pointer is over it or dragging.
 $(function() {
   var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  var paused = false, resumeAt = 0, last = 0;
-  $(document)
-    .on('mouseenter', '#globe_chart', function() { paused = true; })
-    .on('mouseleave', '#globe_chart', function() { resumeAt = Date.now() + 1800; paused = false; })
-    .on('mousedown touchstart', '#globe_chart', function() { paused = true; });
+  var IDS = ['globe_chart', 'pipeline_globe'], paused = {}, resumeAt = {}, last = 0;
+  IDS.forEach(function(id) {
+    var sel = '#' + id;
+    $(document)
+      .on('mouseenter', sel, function() { paused[id] = true; })
+      .on('mouseleave', sel, function() { resumeAt[id] = Date.now() + 1800; paused[id] = false; })
+      .on('mousedown touchstart', sel, function() { paused[id] = true; });
+  });
   function tick(ts) {
-    var el = document.getElementById('globe_chart');
-    if (!reduce && !paused && Date.now() > resumeAt && !document.hidden && el && el.offsetParent !== null &&
-        el.layout && el.layout.geo && el.layout.geo.projection && window.Plotly && ts - last > 45) {
+    if (!reduce && !document.hidden && window.Plotly && ts - last > 45) {
       last = ts;
-      var rot = el.layout.geo.projection.rotation || {};
-      Plotly.relayout(el, { 'geo.projection.rotation.lon': ((rot.lon || 0) + 0.32 + 540) % 360 - 180 });
+      IDS.forEach(function(id) {
+        var el = document.getElementById(id);
+        if (!el || paused[id] || Date.now() <= (resumeAt[id] || 0) || el.offsetParent === null) return;
+        if (el.layout && el.layout.geo && el.layout.geo.projection) {
+          var rot = el.layout.geo.projection.rotation || {};
+          Plotly.relayout(el, { 'geo.projection.rotation.lon': ((rot.lon || 0) + 0.32 + 540) % 360 - 180 });
+        }
+      });
     }
     requestAnimationFrame(tick);
   }
@@ -5425,6 +5499,654 @@ $(function() {
     })
     .on('mouseleave', '.kpi, .fc-card', function() { this.style.transform = ''; });
 });
+)---"
+
+VIZ3D_CSS <- r"---(
+/* ---------- 3D charts: host box, tooltip, card framing ---------- */
+.dc3d { position: relative; width: 100%; overflow: hidden; }
+.dc3d canvas { display: block; touch-action: none; cursor: grab; }
+.dc3d-tip {
+  position: absolute; z-index: 6; display: none; pointer-events: none; max-width: 290px;
+  padding: 9px 12px; border-radius: 11px; font-size: 12.5px; line-height: 1.5; color: #E6EDF6;
+  background: rgba(10,15,22,.95); border: 1px solid rgba(148,163,184,.28);
+  box-shadow: 0 16px 36px rgba(0,0,0,.6), 0 0 28px -12px rgba(59,130,246,.6);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+}
+.dc3d-tip b { color: #fff; }
+.dc3d-empty {
+  display: none; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 3;
+  max-width: 320px; text-align: center; padding: 10px 14px; border-radius: 10px;
+  font-size: 13px; color: #A3B2C6; background: rgba(10,15,22,.8); border: 1px solid rgba(148,163,184,.2);
+}
+.viz-card .card-body {
+  padding: 0 !important; position: relative; overflow: hidden;
+  background: radial-gradient(ellipse at 50% 58%, rgba(34,211,238,.07), rgba(59,130,246,.03) 42%, transparent 70%) !important;
+}
+.viz-card .globe-hint {
+  position: absolute; left: 16px; bottom: 12px; z-index: 2; pointer-events: none;
+  font-size: 12px; color: #8FA3BB; display: flex; align-items: center; gap: 8px;
+}
+.viz-card .globe-hint i { width: 8px; height: 8px; border-radius: 50%; background: #22D3EE; box-shadow: 0 0 10px #22D3EE; animation: livePulse 2.6s ease-out infinite; }
+.globe-card.globe-amber .card-body {
+  background: radial-gradient(circle at 50% 52%, rgba(245,158,11,.11), rgba(59,130,246,.04) 40%, transparent 64%) !important;
+}
+.globe-card.globe-amber .globe-hint i { background: #F59E0B; box-shadow: 0 0 10px #F59E0B; }
+@media (prefers-reduced-motion: reduce) { .viz-card .globe-hint i { animation: none !important; } }
+
+/* ---------- Header title: one clean display face, no gradient fill ---------- */
+.app-title .app-title-name {
+  font-family: 'Sora', var(--font-num), 'Inter', system-ui, sans-serif !important;
+  font-size: 18px !important; font-weight: 600 !important; letter-spacing: 0 !important; line-height: 1.2;
+  background: none !important; background-image: none !important;
+  -webkit-background-clip: border-box !important; background-clip: border-box !important;
+  color: #EAF2FF !important; -webkit-text-fill-color: #EAF2FF !important;
+  text-shadow: 0 0 26px rgba(34,211,238,.28);
+}
+.app-title .app-title-sub { font-family: 'Inter', system-ui, sans-serif; letter-spacing: .005em; }
+
+/* ---------- Contact tab bars grow in instead of appearing ---------- */
+@keyframes barGrow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+.ct-fresh-bar span, .ct-gapbar-track span { transform-origin: left center; animation: barGrow .9s var(--ease) backwards; }
+.ct-fresh-bar span { box-shadow: 0 0 14px -2px currentColor; }
+@media (prefers-reduced-motion: reduce) { .ct-fresh-bar span, .ct-gapbar-track span { animation: none !important; } }
+)---"
+
+VIZ3D_JS <- r"---(
+// 3D charts without external libraries (canvas). Fed from R through Shiny custom messages:
+//   dcRunway  - operators x quarters 3D skyline with a cumulative ramp
+//   dcBars3d  - horizontal 3D bars (top operators)
+//   dcDonut3d - extruded, slowly spinning donut (share of MW)
+(function() {
+  'use strict';
+  var reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  var DPR = Math.min(window.devicePixelRatio || 1, 2);
+  var widgets = [], pending = {}, registered = false;
+
+  function arr(v) { return Array.isArray(v) ? v : (v === null || v === undefined ? [] : [v]); }
+  function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function safeTip(s) { return esc(s).replace(/&lt;(\/?)b&gt;/g, '<$1b>').replace(/&lt;br&gt;/g, '<br>'); }
+  function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
+  function fontFamily() { return getComputedStyle(document.body).fontFamily || 'Inter, system-ui, sans-serif'; }
+  function numFont() { return (getComputedStyle(document.documentElement).getPropertyValue('--font-num') || '').trim() || fontFamily(); }
+  function hex(h) { h = h.replace('#', ''); return [parseInt(h.substr(0, 2), 16), parseInt(h.substr(2, 2), 16), parseInt(h.substr(4, 2), 16)]; }
+  function rgb(c, a) { return 'rgba(' + (c[0] | 0) + ',' + (c[1] | 0) + ',' + (c[2] | 0) + ',' + (a === undefined ? 1 : a) + ')'; }
+  function mix(c1, c2, t) { return [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)]; }
+  function shade(c, k) { return k >= 0 ? mix(c, [255, 255, 255], k) : mix(c, [0, 0, 0], -k); }
+  function fmtNum(v) {
+    if (v >= 100) return Math.round(v).toLocaleString('en-US');
+    if (v >= 10) return (Math.round(v * 10) / 10).toLocaleString('en-US');
+    return (Math.round(v * 100) / 100).toLocaleString('en-US');
+  }
+  function niceTicks(max, n) {
+    if (!(max > 0)) return [0];
+    var raw = max / n, p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
+    var step = (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * p, out = [];
+    for (var v = 0; v <= max * 1.0001; v += step) out.push(v);
+    return out;
+  }
+  function inPoly(x, y, p) {
+    var c = false;
+    for (var i = 0, j = p.length - 1; i < p.length; j = i++) {
+      if (((p[i][1] > y) !== (p[j][1] > y)) && (x < (p[j][0] - p[i][0]) * (y - p[i][1]) / (p[j][1] - p[i][1]) + p[i][0])) c = !c;
+    }
+    return c;
+  }
+  function ellipsize(ctx, s, maxW) {
+    if (ctx.measureText(s).width <= maxW) return s;
+    while (s.length > 2 && ctx.measureText(s + '…').width > maxW) s = s.slice(0, -1);
+    return s + '…';
+  }
+
+  var BLUE = [hex('#2563EB'), hex('#22D3EE'), hex('#E0F2FE')];
+  function ramp(t) { t = clamp(t, 0, 1); return t < 0.5 ? mix(BLUE[0], BLUE[1], t * 2) : mix(BLUE[1], BLUE[2], (t - 0.5) * 2); }
+  var ROW_COLORS = ['#22D3EE', '#3B82F6', '#A78BFA', '#2DD4BF', '#FBBF24', '#F472B6', '#60A5FA'].map(hex);
+  var OTHER_COLOR = hex('#7C8CA3');
+  var SLICE_COLORS = ['#22D3EE', '#3B82F6', '#6366F1', '#A78BFA', '#2DD4BF', '#F59E0B', '#60A5FA', '#64748B'].map(hex);
+
+  // ---------- camera + polygon renderer shared by all charts ----------
+  var LIGHT = (function() { var l = [-0.35, 0.8, -0.5], n = Math.hypot(l[0], l[1], l[2]); return [l[0] / n, l[1] / n, l[2] / n]; })();
+  function lightK(n) { return -0.40 + 0.78 * Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]); }
+  function camOf(S, yaw, pitch) {
+    var cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+    return {
+      P: function(x, y, z) {
+        x -= S.cx; y -= S.cy; z -= S.cz;
+        var x1 = cy * x + sy * z, z1 = -sy * x + cy * z, y2 = cp * y + sp * z1, z2 = -sp * y + cp * z1, zc = z2 + S.dist, s = S.f / zc;
+        return { x: x1, y: y2, z: zc, sx: x1 * s, sy: -y2 * s };
+      },
+      N: function(n) {
+        var x1 = cy * n[0] + sy * n[2], z1 = -sy * n[0] + cy * n[2];
+        return [x1, cp * n[1] + sp * z1, -sp * n[1] + cp * z1];
+      }
+    };
+  }
+  // Scale + offset that keep every corner inside `area` for all camera angles the chart can reach
+  function fit(S, corners, yaws, pitches, area) {
+    var mnx = 1e9, mxx = -1e9, mny = 1e9, mxy = -1e9;
+    yaws.forEach(function(yw) { pitches.forEach(function(pt) {
+      var cam = camOf(S, yw, pt);
+      corners.forEach(function(c) { var p = cam.P(c[0], c[1], c[2]); mnx = Math.min(mnx, p.sx); mxx = Math.max(mxx, p.sx); mny = Math.min(mny, p.sy); mxy = Math.max(mxy, p.sy); });
+    }); });
+    var k = Math.min(area.w / (mxx - mnx), area.h / (mxy - mny));
+    return { k: k, ox: area.x + (area.w - (mxx - mnx) * k) / 2 - mnx * k, oy: area.y + (area.h - (mxy - mny) * k) / 2 - mny * k };
+  }
+  // polys: { v:[[x,y,z]..], n:[nx,ny,nz], col:[r,g,b], o:ownerId, wall:bool }
+  function drawPolys(w, polys, cam, F, hot, dimOthers) {
+    var ctx = w.ctx, vis = [], i, j;
+    for (i = 0; i < polys.length; i++) {
+      var q = polys[i], n = q.v.length, vs = new Array(n), mx = 0, my = 0, mz = 0;
+      for (j = 0; j < n; j++) { vs[j] = cam.P(q.v[j][0], q.v[j][1], q.v[j][2]); mx += vs[j].x; my += vs[j].y; mz += vs[j].z; }
+      mx /= n; my /= n; mz /= n;
+      var nc = cam.N(q.n);
+      if (nc[0] * mx + nc[1] * my + nc[2] * mz >= 0) continue;
+      vis.push({ q: q, vs: vs, d: mz });
+    }
+    vis.sort(function(a, b) { return b.d - a.d; });
+    w.faces = [];
+    for (i = 0; i < vis.length; i++) {
+      var f = vis[i], qq = f.q, isHot = hot !== undefined && hot >= 0 && qq.o === hot;
+      var col = shade(qq.col, lightK(qq.n));
+      if (isHot) col = shade(col, 0.2); else if (dimOthers && hot >= 0) col = mix(col, [8, 12, 18], 0.5);
+      var pts = f.vs.map(function(p) { return [F.ox + p.sx * F.k, F.oy + p.sy * F.k]; });
+      ctx.beginPath();
+      for (j = 0; j < pts.length; j++) j ? ctx.lineTo(pts[j][0], pts[j][1]) : ctx.moveTo(pts[j][0], pts[j][1]);
+      ctx.closePath();
+      if (qq.vgrad) {
+        var yt = 1e9, yb = -1e9; pts.forEach(function(p) { yt = Math.min(yt, p[1]); yb = Math.max(yb, p[1]); });
+        var g = ctx.createLinearGradient(0, yt, 0, yb);
+        g.addColorStop(0, rgb(shade(col, 0.14))); g.addColorStop(1, rgb(shade(col, -0.38)));
+        ctx.fillStyle = g;
+      } else ctx.fillStyle = rgb(col);
+      ctx.fill();
+      if (qq.seam) { ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 0.9; } else { ctx.strokeStyle = isHot ? 'rgba(255,255,255,.9)' : (qq.edge || 'rgba(255,255,255,.14)'); ctx.lineWidth = isHot ? 1.4 : 0.7; }
+      ctx.stroke();
+      if (qq.o !== undefined && qq.o >= 0) w.faces.push({ i: qq.o, pts: pts });
+    }
+  }
+
+  // ---------- shared widget plumbing ----------
+  function mount(el) {
+    el.classList.add('dc3d');
+    el.innerHTML = '';
+    var cv = document.createElement('canvas'), tip = document.createElement('div'), empty = document.createElement('div');
+    tip.className = 'dc3d-tip'; empty.className = 'dc3d-empty';
+    el.appendChild(cv); el.appendChild(tip); el.appendChild(empty);
+    return { cv: cv, tip: tip, empty: empty, ctx: cv.getContext('2d') };
+  }
+  function base(w, el, kind) {
+    var m = mount(el);
+    w.el = el; w.cv = m.cv; w.tip = m.tip; w.empty = m.empty; w.ctx = m.ctx; w.kind = kind;
+    w.faces = []; w.hover = -1; w.t0 = 0; w.need = true; w.dirtySize = true; w.items = [];
+    w.cv.addEventListener('pointerleave', function() { w.hover = -1; hideTip(w); w.need = true; });
+  }
+  function sizeCanvas(w) {
+    var W = w.el.clientWidth, H = w.el.clientHeight;
+    if (!W || !H) return false;
+    if (w.W !== W || w.H !== H) {
+      w.W = W; w.H = H;
+      w.cv.width = Math.round(W * DPR); w.cv.height = Math.round(H * DPR);
+      w.cv.style.width = W + 'px'; w.cv.style.height = H + 'px';
+      w.ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      w.dirtySize = true;
+    }
+    return true;
+  }
+  function showTip(w, html, x, y) {
+    w.tip.innerHTML = html; w.tip.style.display = 'block';
+    var tw = w.tip.offsetWidth, th = w.tip.offsetHeight, left = x + 16, top = y + 14;
+    if (left + tw > w.W - 6) left = x - tw - 16;
+    if (top + th > w.H - 6) top = y - th - 14;
+    w.tip.style.left = Math.max(6, left) + 'px'; w.tip.style.top = Math.max(6, top) + 'px';
+  }
+  function hideTip(w) { w.tip.style.display = 'none'; }
+  function visible(w) { return w.el.offsetParent !== null && !document.hidden; }
+  function setEmpty(w, n, msg) {
+    w.empty.textContent = n ? '' : (msg || 'Nothing to show for the current filters.');
+    w.empty.style.display = n ? 'none' : 'block';
+    if (!n) { hideTip(w); w.ctx && w.W && w.ctx.clearRect(0, 0, w.W, w.H); }
+  }
+  function hitFace(w, px, py) {
+    for (var i = w.faces.length - 1; i >= 0; i--) if (inPoly(px, py, w.faces[i].pts)) return w.faces[i].i;
+    return -1;
+  }
+  function polyPath(ctx, pts) { ctx.beginPath(); pts.forEach(function(p, j) { j ? ctx.lineTo(p.px, p.py) : ctx.moveTo(p.px, p.py); }); ctx.closePath(); }
+  // Drag-to-rotate shared by the runway and the donut
+  function dragRig(w, onDrag) {
+    var drag = null;
+    w.cv.addEventListener('pointerdown', function(e) {
+      drag = { x: e.clientX, y: e.clientY }; w.dragging = true; w.cv.setPointerCapture(e.pointerId); hideTip(w); w.idleAt = Date.now(); w.need = true;
+    });
+    w.cv.addEventListener('pointerup', function() { drag = null; w.dragging = false; w.idleAt = Date.now(); });
+    w.cv.addEventListener('pointercancel', function() { drag = null; w.dragging = false; });
+    w.cv.addEventListener('pointermove', function(e) {
+      if (!drag) return;
+      var dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+      onDrag(dx, dy); w.idleAt = Date.now(); w.need = true;
+    });
+  }
+
+  // ======================================================================
+  // RUNWAY: operators (depth) x quarters (width), MW as height
+  // ======================================================================
+  function Runway(el) {
+    base(this, el, 'runway');
+    this.rows = []; this.quarters = []; this.cells = []; this.cum = []; this.prev = {};
+    this.yaw0 = -0.3; this.pitch0 = 0.5; this.dy = 0; this.dp = 0; this.idleAt = 0; this.mx = 0; this.my = 0;
+    var w = this;
+    dragRig(this, function(dx, dy) { w.dy = clamp(w.dy + dx * 0.005, -0.45, 0.45); w.dp = clamp(w.dp - dy * 0.004, -0.2, 0.3); });
+    this.cv.addEventListener('dblclick', function() { w.dy = 0; w.dp = 0; w.need = true; });
+    this.cv.addEventListener('pointermove', function(e) {
+      if (w.dragging) return;
+      var r = w.cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
+      w.hover = hitFace(w, px, py); w.cv.style.cursor = w.hover >= 0 ? 'pointer' : 'grab'; w.idleAt = Date.now(); w.need = true;
+      if (w.hover >= 0) showTip(w, safeTip(w.cells[w.hover].tip), px, py); else hideTip(w);
+    });
+  }
+  Runway.prototype.setData = function(m) {
+    var self = this, prev = {};
+    this.cells.forEach(function(c) { prev[c.key] = c.cur; });
+    this.rows = arr(m.rows).map(String); this.quarters = arr(m.quarters).map(String);
+    var r = arr(m.r), c = arr(m.c), mw = arr(m.mw), tip = arr(m.tip), cells = [], mx = 0;
+    for (var i = 0; i < r.length; i++) {
+      var key = this.rows[r[i]] + '|' + this.quarters[c[i]];
+      cells.push({ r: +r[i], c: +c[i], v: +mw[i] || 0, tip: tip[i] || '', key: key, from: prev[key] || 0, cur: 0 });
+      mx = Math.max(mx, +mw[i] || 0);
+    }
+    this.cells = cells; this.max = mx || 1; this.cum = arr(m.cum).map(Number); this.cumTips = arr(m.cumtip).map(String);
+    this.unit = m.unit || 'MW'; this.otherRow = m.other_row === undefined || m.other_row === null ? -1 : +m.other_row;
+    setEmpty(this, cells.length, m.empty);
+    this.t0 = performance.now(); this.anim = !reduce; this.need = true; this.dirtySize = true; this.hover = -1; hideTip(this);
+    if (reduce) cells.forEach(function(x) { x.cur = x.v; });
+  };
+  Runway.prototype.restart = function(now) { this.cells.forEach(function(c) { c.from = 0; }); this.t0 = now; this.anim = !reduce; this.need = true; this.dirtySize = true; };
+  Runway.prototype.colorOf = function(r) { return r === this.otherRow ? OTHER_COLOR : ROW_COLORS[r % ROW_COLORS.length]; };
+  Runway.prototype.layout = function() {
+    var nc = Math.max(this.quarters.length, 4), nr = Math.max(this.rows.length, 2), S = {};
+    var ctx = this.ctx; ctx.font = '12px ' + fontFamily();
+    var lw = 0; this.rows.forEach(function(t) { lw = Math.max(lw, ctx.measureText(t).width); });
+    this.padL = Math.min(lw, 150) + 40; this.padR = 46; this.padT = 40; this.padB = 40;
+    var area = { x: this.padL, y: this.padT, w: this.W - this.padL - this.padR, h: this.H - this.padT - this.padB };
+    S.Z = nr * 1.15; S.Y = clamp(S.Z * 0.42, 2.6, 4.4); S.pad = 0.35;
+    var seen = S.Z * Math.sin(this.pitch0) + S.Y * Math.cos(this.pitch0);
+    S.X = clamp((area.w / area.h) * 0.9 * seen, nc * 1.0, nc * 3.0); S.qp = S.X / nc;
+    S.cx = S.X / 2; S.cy = S.Y * 0.4; S.cz = S.Z / 2; S.dist = Math.max(S.X, S.Y, S.Z) * 2.6; S.f = S.dist;
+    this.S = S;
+    var p = S.pad, corners = [];
+    [-p, S.X + p].forEach(function(x) { [0, S.Y + 0.3].forEach(function(y) { [-p, S.Z + p].forEach(function(z) { corners.push([x, y, z]); }); }); });
+    this.corners = corners; this.area = area;
+  };
+  Runway.prototype.draw = function(now) {
+    var ctx = this.ctx, W = this.W, H = this.H, S = this.S, self = this, p = S.pad, i;
+    var el = now - this.t0, nCells = this.cells.length, total = 900 + this.quarters.length * 70 + 500;
+    var animating = this.anim && el < total + 40;
+    this.cells.forEach(function(c) {
+      var e = reduce ? 1 : easeOut(clamp((el - c.c * 70 - c.r * 30) / 760, 0, 1));
+      c.cur = lerp(c.from, c.v, e);
+    });
+    if (el >= total) this.anim = false;
+    var idle = !reduce && !this.dragging && this.hover < 0 && Date.now() - (this.idleAt || 0) > 2200;
+    var yaw = this.yaw0 + this.dy + (idle ? 0.12 * Math.sin(now / 2800) : 0);
+    this.yawNow = lerp(this.yawNow === undefined ? yaw : this.yawNow, yaw, 0.16);
+    var pitch = this.pitch0 + this.dp; this.pitchNow = lerp(this.pitchNow === undefined ? pitch : this.pitchNow, pitch, 0.16);
+    var cam = camOf(S, this.yawNow, this.pitchNow), F = fit(S, this.corners, [this.yawNow], [this.pitchNow], this.area);
+    function P(x, y, z) { var q = cam.P(x, y, z); q.px = F.ox + q.sx * F.k; q.py = F.oy + q.sy * F.k; return q; }
+    ctx.clearRect(0, 0, W, H);
+    var maxV = this.max, ticks = niceTicks(maxV, 4), top = ticks[ticks.length - 1] || maxV;
+    // floor
+    var f1 = P(-p, 0, -p), f2 = P(S.X + p, 0, -p), f3 = P(S.X + p, 0, S.Z + p), f4 = P(-p, 0, S.Z + p);
+    polyPath(ctx, [f1, f2, f3, f4]);
+    var fg = ctx.createLinearGradient(0, f4.py, 0, f1.py); fg.addColorStop(0, 'rgba(59,130,246,.05)'); fg.addColorStop(1, 'rgba(34,211,238,.13)');
+    ctx.fillStyle = fg; ctx.fill(); ctx.strokeStyle = 'rgba(148,163,184,.30)'; ctx.lineWidth = 1; ctx.stroke();
+    // floor grid: one line per quarter, one per operator row
+    ctx.strokeStyle = 'rgba(148,163,184,.10)'; ctx.lineWidth = 0.7;
+    for (i = 0; i <= this.quarters.length; i++) { var a = P(i * S.qp, 0, -p), b = P(i * S.qp, 0, S.Z + p); ctx.beginPath(); ctx.moveTo(a.px, a.py); ctx.lineTo(b.px, b.py); ctx.stroke(); }
+    // back wall + left wall with value grid
+    var w1 = P(-p, S.Y, S.Z + p), w2 = P(S.X + p, S.Y, S.Z + p);
+    polyPath(ctx, [f4, f3, w2, w1]); ctx.fillStyle = 'rgba(148,163,184,.035)'; ctx.fill();
+    // one soft band per operator row, in that operator's colour
+    var rp = S.Z / Math.max(this.rows.length, 1);
+    this.rows.forEach(function(name, r) {
+      var z0 = r * rp + 0.04, z1 = (r + 1) * rp - 0.04, b1 = P(0, 0, z0), b2 = P(S.X, 0, z0), b3 = P(S.X, 0, z1), b4 = P(0, 0, z1);
+      polyPath(ctx, [b1, b2, b3, b4]); ctx.fillStyle = rgb(self.colorOf(r), r === (self.hover >= 0 ? self.cells[self.hover].r : -1) ? 0.15 : 0.07); ctx.fill();
+    });
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.font = '11px ' + fontFamily();
+    ticks.forEach(function(t) {
+      var yy = t / top * S.Y, aa = P(-p, yy, S.Z + p), bb = P(S.X + p, yy, S.Z + p), cc = P(-p, yy, -p);
+      ctx.strokeStyle = 'rgba(148,163,184,.15)'; ctx.beginPath(); ctx.moveTo(aa.px, aa.py); ctx.lineTo(bb.px, bb.py); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cc.px, cc.py); ctx.lineTo(aa.px, aa.py); ctx.stroke();
+      ctx.fillStyle = '#8FA3BB'; ctx.fillText(fmtNum(t), bb.px + 8, bb.py);
+    });
+    // cumulative ramp on the back wall
+    var nq = this.quarters.length, cumMax = 0; this.cum.forEach(function(v) { cumMax = Math.max(cumMax, v); });
+    if (nq && cumMax > 0) {
+      var prog = reduce ? 1 : easeOut(clamp((el - 650) / 1000, 0, 1)), pts = [], zc = S.Z + p - 0.02;
+      for (i = 0; i < nq; i++) pts.push(P((i + 0.5) * S.qp, (this.cum[i] || 0) / cumMax * S.Y * 0.94, zc));
+      var last = (nq - 1) * prog, seg = [], base0 = [];
+      for (i = 0; i <= Math.floor(last); i++) seg.push(pts[i]);
+      if (last > Math.floor(last) && Math.floor(last) + 1 < nq) { var u = last - Math.floor(last), a0 = pts[Math.floor(last)], a1 = pts[Math.floor(last) + 1]; seg.push({ px: lerp(a0.px, a1.px, u), py: lerp(a0.py, a1.py, u) }); }
+      if (seg.length > 1) {
+        var fl = seg[seg.length - 1];
+        ctx.beginPath(); seg.forEach(function(q, j) { j ? ctx.lineTo(q.px, q.py) : ctx.moveTo(q.px, q.py); });
+        var b1 = P(0.5, 0, zc), b2 = P(0.5 + (seg.length - 1), 0, zc);
+        ctx.lineTo(fl.px, P(0, 0, zc).py); ctx.lineTo(seg[0].px, P(0, 0, zc).py); ctx.closePath();
+        var ag = ctx.createLinearGradient(0, w1.py, 0, f4.py); ag.addColorStop(0, 'rgba(245,158,11,.22)'); ag.addColorStop(1, 'rgba(245,158,11,0)');
+        ctx.fillStyle = ag; ctx.fill();
+        ctx.save(); ctx.shadowColor = 'rgba(245,158,11,.9)'; ctx.shadowBlur = 12; ctx.strokeStyle = '#FBBF24'; ctx.lineWidth = 2.2; ctx.lineJoin = 'round';
+        ctx.beginPath(); seg.forEach(function(q, j) { j ? ctx.lineTo(q.px, q.py) : ctx.moveTo(q.px, q.py); }); ctx.stroke(); ctx.restore();
+        for (i = 0; i < seg.length && i < nq; i++) if (seg[i] === pts[i]) { ctx.fillStyle = '#FEF3C7'; ctx.beginPath(); ctx.arc(pts[i].px, pts[i].py, 3, 0, 7); ctx.fill(); }
+        ctx.save(); ctx.shadowColor = 'rgba(245,158,11,.9)'; ctx.shadowBlur = 8; ctx.strokeStyle = '#FBBF24'; ctx.lineWidth = 2.2;
+        ctx.beginPath(); ctx.moveTo(this.padL, 18); ctx.lineTo(this.padL + 22, 18); ctx.stroke(); ctx.restore();
+        ctx.font = '12px ' + fontFamily(); ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#CBD5E1';
+        ctx.fillText('Cumulative capacity', this.padL + 30, 18);
+        var cw = ctx.measureText('Cumulative capacity').width; ctx.font = '600 12px ' + fontFamily(); ctx.fillStyle = '#FDE68A';
+        ctx.fillText(fmtNum(cumMax) + ' ' + this.unit + ' by ' + this.quarters[nq - 1], this.padL + 30 + cw + 10, 18);
+      }
+    }
+    // build boxes
+    var bw = Math.min(1.05, S.qp * 0.46), bd = 0.62, polys = [], boxes = [], rowPitch = S.Z / Math.max(this.rows.length, 1);
+    this.cells.forEach(function(c, idx) {
+      if (c.cur <= self.max * 0.0008) return;
+      var x0 = c.c * S.qp + (S.qp - bw) / 2, x1 = x0 + bw, z0 = c.r * rowPitch + (rowPitch - bd) / 2, z1 = z0 + bd, y1 = Math.max(0.001, c.cur / top * S.Y);
+      boxes.push({ x0: x0, x1: x1, z0: z0, z1: z1, y1: y1, c: c, idx: idx });
+    });
+    // soft shadows on the floor
+    boxes.forEach(function(b) {
+      var s1 = P(b.x0 + 0.08, 0, b.z0 - 0.06), s2 = P(b.x1 + 0.26, 0, b.z0 - 0.06), s3 = P(b.x1 + 0.26, 0, b.z1 + 0.12), s4 = P(b.x0 + 0.08, 0, b.z1 + 0.12);
+      polyPath(ctx, [s1, s2, s3, s4]); ctx.fillStyle = 'rgba(0,0,0,.30)'; ctx.fill();
+    });
+    boxes.forEach(function(b) {
+      var col = self.colorOf(b.c.r), o = b.idx;
+      var X0 = b.x0, X1 = b.x1, Z0 = b.z0, Z1 = b.z1, Y1 = b.y1;
+      polys.push({ v: [[X0, Y1, Z0], [X1, Y1, Z0], [X1, Y1, Z1], [X0, Y1, Z1]], n: [0, 1, 0], col: shade(col, 0.1), o: o });
+      polys.push({ v: [[X0, 0, Z0], [X1, 0, Z0], [X1, Y1, Z0], [X0, Y1, Z0]], n: [0, 0, -1], col: col, o: o, vgrad: true });
+      polys.push({ v: [[X0, 0, Z1], [X0, 0, Z0], [X0, Y1, Z0], [X0, Y1, Z1]], n: [-1, 0, 0], col: col, o: o, vgrad: true });
+      polys.push({ v: [[X1, 0, Z0], [X1, 0, Z1], [X1, Y1, Z1], [X1, Y1, Z0]], n: [1, 0, 0], col: col, o: o, vgrad: true });
+      polys.push({ v: [[X1, 0, Z1], [X0, 0, Z1], [X0, Y1, Z1], [X1, Y1, Z1]], n: [0, 0, 1], col: col, o: o, vgrad: true });
+    });
+    drawPolys(this, polys, cam, F, this.hover, true);
+    // value labels: biggest first, skipping any that would land on one already placed
+    ctx.font = '600 12px ' + fontFamily(); ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+    var placed = [], cand = boxes.slice().sort(function(a, b) { return (b.idx === self.hover) - (a.idx === self.hover) || b.c.v - a.c.v; });
+    cand.forEach(function(b) {
+      var hot = b.idx === self.hover;
+      if (!hot && (b.c.v < self.max * 0.22 || placed.length >= 16)) return;
+      var q = P((b.x0 + b.x1) / 2, b.y1, (b.z0 + b.z1) / 2), txt = fmtNum(b.c.v), tw = ctx.measureText(txt).width + 6;
+      var box = { x: q.px - tw / 2, y: q.py - 22, w: tw, h: 16 };
+      if (!hot && placed.some(function(o) { return box.x < o.x + o.w && box.x + box.w > o.x && box.y < o.y + o.h && box.y + box.h > o.y; })) return;
+      placed.push(box);
+      ctx.globalAlpha = reduce ? 1 : clamp((el - b.c.c * 70 - 500) / 300, 0, 1);
+      ctx.fillStyle = hot ? '#FFFFFF' : '#E6EDF6'; ctx.fillText(txt, q.px, q.py - 7); ctx.globalAlpha = 1;
+    });
+    // operator labels (left) and quarter labels (front edge)
+    ctx.font = '12px ' + fontFamily(); ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    var hotRow = this.hover >= 0 ? this.cells[this.hover].r : -1;
+    this.rows.forEach(function(name, r) {
+      var q = P(-p - 0.05, 0, r * rowPitch + rowPitch / 2), col = self.colorOf(r), lbl = ellipsize(ctx, name, self.padL - 34);
+      ctx.fillStyle = r === hotRow ? '#FFFFFF' : '#CBD5E1'; ctx.fillText(lbl, q.px - 14, q.py);
+      ctx.fillStyle = rgb(col); ctx.beginPath(); ctx.arc(q.px - 5, q.py, 3.5, 0, 7); ctx.fill();
+    });
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    var step = 1, q0 = P(0.5 * S.qp, 0, -p), q1 = P(1.5 * S.qp, 0, -p), gap = Math.abs(q1.px - q0.px), mw = 0;
+    this.quarters.forEach(function(t) { mw = Math.max(mw, ctx.measureText(t).width); });
+    while (mw + 10 > gap * step) step++;
+    var hotQ = this.hover >= 0 ? this.cells[this.hover].c : -1;
+    this.quarters.forEach(function(t, c) {
+      if (c % step && c !== hotQ) return;
+      var q = P((c + 0.5) * S.qp, 0, -p - 0.1); ctx.fillStyle = c === hotQ ? '#FFFFFF' : '#CBD5E1'; ctx.fillText(t, q.px, q.py + 6);
+    });
+    this.need = animating || this.dragging || idle || Math.abs(yaw - this.yawNow) + Math.abs(pitch - this.pitchNow) > 0.0006;
+  };
+
+  // ======================================================================
+  // HORIZONTAL 3D BARS (top operators)
+  // ======================================================================
+  function HBars(el) {
+    base(this, el, 'bars');
+    this.mx = 0.5; this.my = 0.5; this.yaw = 0; this.pitch = 0; this.prev = {};
+    var w = this;
+    this.cv.addEventListener('pointermove', function(e) {
+      var r = w.cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
+      w.mx = px / r.width; w.my = py / r.height; w.need = true;
+      w.hover = hitFace(w, px, py); w.cv.style.cursor = w.hover >= 0 ? 'pointer' : 'default';
+      if (w.hover >= 0) showTip(w, safeTip(w.items[w.hover].tip), px, py); else hideTip(w);
+    });
+    this.cv.addEventListener('pointerleave', function() { w.mx = 0.5; w.my = 0.5; });
+  }
+  HBars.prototype.setData = function(m) {
+    var labels = arr(m.labels), values = arr(m.values), tips = arr(m.tips), vl = arr(m.vlabels), items = [], mx = 0, prev = {};
+    this.items.forEach(function(it) { prev[it.label] = it.cur; });
+    for (var i = 0; i < labels.length; i++) {
+      var v = +values[i] || 0; mx = Math.max(mx, v);
+      items.push({ label: String(labels[i]), v: v, tip: tips[i] || '', vl: vl[i] !== undefined ? String(vl[i]) : fmtNum(v), from: prev[String(labels[i])] || 0, cur: 0 });
+    }
+    this.items = items; this.max = mx || 1;
+    setEmpty(this, items.length, m.empty);
+    this.t0 = performance.now(); this.anim = !reduce; this.need = true; this.dirtySize = true; this.hover = -1; hideTip(this);
+    if (reduce) items.forEach(function(it) { it.cur = it.v; });
+  };
+  HBars.prototype.restart = function(now) { this.items.forEach(function(it) { it.from = 0; }); this.t0 = now; this.anim = !reduce; this.need = true; this.dirtySize = true; };
+  HBars.prototype.layout = function() {
+    var n = this.items.length, ctx = this.ctx; ctx.font = '12px ' + fontFamily();
+    var lw = 0; this.items.forEach(function(it) { lw = Math.max(lw, ctx.measureText(it.label).width); });
+    this.padL = Math.min(lw, 170) + 16; this.padR = 62; this.padT = 14; this.padB = 32;
+    var area = { x: this.padL, y: this.padT, w: this.W - this.padL - this.padR, h: this.H - this.padT - this.padB };
+    var S = { Z: Math.max(n, 4), Y: 0.7, pad: 0.3, bd: 0.66, bh: 0.62 };
+    S.X = clamp(S.Z * (area.w / area.h) * 1.15, 9, 30);
+    S.cx = S.X / 2; S.cy = 0.4; S.cz = S.Z / 2; S.dist = Math.max(S.X, S.Z) * 3.2; S.f = S.dist; S.yaw0 = -0.14; S.pitch0 = 0.9;
+    this.S = S;
+    var p = S.pad, corners = [[-p, 0, -p], [S.X + p, 0, -p], [-p, 0, S.Z + p], [S.X + p, 0, S.Z + p], [-p, S.Y, S.Z + p], [S.X + p, S.Y, S.Z + p]];
+    this.F = fit(S, corners, [S.yaw0 - 0.18, S.yaw0, S.yaw0 + 0.18], [S.pitch0 - 0.11, S.pitch0, S.pitch0 + 0.11], area);
+  };
+  HBars.prototype.draw = function(now) {
+    var ctx = this.ctx, W = this.W, H = this.H, S = this.S, F = this.F, items = this.items, self = this, p = S.pad;
+    var el = now - this.t0, total = 650 + items.length * 55, animating = this.anim && el < total + 40;
+    items.forEach(function(it, i) { it.cur = lerp(it.from, it.v, reduce ? 1 : easeOut(clamp((el - i * 55) / 650, 0, 1))); it.p = reduce ? 1 : clamp((el - i * 55) / 650, 0, 1); });
+    if (el >= total) this.anim = false;
+    var ty = S.yaw0 + (this.mx - 0.5) * (reduce ? 0 : 0.36), tp = S.pitch0 + (this.my - 0.5) * (reduce ? 0 : -0.22);
+    this.yaw = lerp(this.yaw || S.yaw0, ty, 0.12); this.pitch = lerp(this.pitch || S.pitch0, tp, 0.12);
+    var moving = Math.abs(ty - this.yaw) + Math.abs(tp - this.pitch) > 0.0008, cam = camOf(S, this.yaw, this.pitch);
+    function P(x, y, z) { var q = cam.P(x, y, z); q.px = F.ox + q.sx * F.k; q.py = F.oy + q.sy * F.k; return q; }
+    ctx.clearRect(0, 0, W, H);
+    var ticks = niceTicks(this.max, 4), top = ticks[ticks.length - 1] || this.max;
+    var f1 = P(-p, 0, -p), f2 = P(S.X + p, 0, -p), f3 = P(S.X + p, 0, S.Z + p), f4 = P(-p, 0, S.Z + p);
+    polyPath(ctx, [f1, f2, f3, f4]);
+    var fg = ctx.createLinearGradient(0, f4.py, 0, f1.py); fg.addColorStop(0, 'rgba(59,130,246,.04)'); fg.addColorStop(1, 'rgba(34,211,238,.12)');
+    ctx.fillStyle = fg; ctx.fill(); ctx.strokeStyle = 'rgba(148,163,184,.28)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.strokeStyle = 'rgba(148,163,184,.16)'; ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.font = '11px ' + fontFamily();
+    ticks.forEach(function(t) {
+      var xx = t / top * S.X, a = P(xx, 0, -p), b = P(xx, 0, S.Z + p);
+      ctx.beginPath(); ctx.moveTo(a.px, a.py); ctx.lineTo(b.px, b.py); ctx.stroke();
+      ctx.fillStyle = '#8FA3BB'; ctx.fillText(fmtNum(t), a.px, a.py + 8);
+    });
+    var boxes = [], polys = [];
+    items.forEach(function(it, i) {
+      if (it.cur <= self.max * 0.0008) return;
+      var z0 = (items.length - 1 - i) + (1 - S.bd) / 2, x1 = Math.max(0.001, it.cur / top * S.X);
+      boxes.push({ i: i, x1: x1, z0: z0, z1: z0 + S.bd, depth: P(x1 / 2, S.bh / 2, z0 + S.bd / 2).z });
+    });
+    boxes.sort(function(a, b) { return b.depth - a.depth; });
+    boxes.forEach(function(b) {
+      var s1 = P(0.1, 0, b.z0 - 0.08), s2 = P(b.x1 + 0.22, 0, b.z0 - 0.08), s3 = P(b.x1 + 0.22, 0, b.z1 + 0.1), s4 = P(0.1, 0, b.z1 + 0.1);
+      polyPath(ctx, [s1, s2, s3, s4]); ctx.fillStyle = 'rgba(0,0,0,.28)'; ctx.fill();
+      var it = items[b.i], col = ramp(0.1 + 0.66 * (it.v / self.max)), X0 = 0, X1 = b.x1, Z0 = b.z0, Z1 = b.z1, Y1 = S.bh;
+      polys.push({ v: [[X0, Y1, Z0], [X1, Y1, Z0], [X1, Y1, Z1], [X0, Y1, Z1]], n: [0, 1, 0], col: shade(col, 0.08), o: b.i });
+      polys.push({ v: [[X0, 0, Z0], [X1, 0, Z0], [X1, Y1, Z0], [X0, Y1, Z0]], n: [0, 0, -1], col: col, o: b.i, vgrad: true });
+      polys.push({ v: [[X0, 0, Z1], [X0, 0, Z0], [X0, Y1, Z0], [X0, Y1, Z1]], n: [-1, 0, 0], col: col, o: b.i, vgrad: true });
+      polys.push({ v: [[X1, 0, Z0], [X1, 0, Z1], [X1, Y1, Z1], [X1, Y1, Z0]], n: [1, 0, 0], col: col, o: b.i, vgrad: true });
+      polys.push({ v: [[X1, 0, Z1], [X0, 0, Z1], [X0, Y1, Z1], [X1, Y1, Z1]], n: [0, 0, 1], col: col, o: b.i, vgrad: true });
+    });
+    drawPolys(this, polys, cam, F, this.hover, false);
+    ctx.font = '600 12px ' + fontFamily(); ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    boxes.forEach(function(b) {
+      var it = items[b.i], q = P(b.x1, S.bh / 2, (b.z0 + b.z1) / 2);
+      ctx.globalAlpha = clamp((it.p - 0.55) / 0.45, 0, 1); ctx.fillStyle = b.i === self.hover ? '#FFFFFF' : '#E6EDF6';
+      ctx.fillText(it.vl, q.px + 10, q.py - 1); ctx.globalAlpha = 1;
+    });
+    ctx.font = '12px ' + fontFamily(); ctx.textAlign = 'right';
+    items.forEach(function(it, i) {
+      var q = P(-p + 0.05, 0, (items.length - 1 - i) + 0.5);
+      ctx.fillStyle = i === self.hover ? '#FFFFFF' : '#CBD5E1'; ctx.fillText(ellipsize(ctx, it.label, self.padL - 22), q.px - 8, q.py - 2);
+    });
+    this.need = animating || moving;
+  };
+
+  // ======================================================================
+  // 3D DONUT (share of MW)
+  // ======================================================================
+  function Donut(el) {
+    base(this, el, 'donut');
+    this.spin = -0.6; this.pitch = 0.95; this.idleAt = 0; this.pop = []; this.legend = [];
+    var w = this;
+    dragRig(this, function(dx, dy) { w.spin += dx * 0.01; w.pitch = clamp(w.pitch - dy * 0.005, 0.7, 1.2); });
+    this.cv.addEventListener('pointermove', function(e) {
+      if (w.dragging) return;
+      var r = w.cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top, hit = -1, i;
+      for (i = 0; i < w.legend.length; i++) { var L = w.legend[i]; if (px >= L.x && px <= L.x + L.w && py >= L.y && py <= L.y + L.h) hit = L.i; }
+      var fromLegend = hit >= 0; if (hit < 0) hit = hitFace(w, px, py);
+      w.hover = hit; w.cv.style.cursor = hit >= 0 ? 'pointer' : 'grab'; w.idleAt = Date.now(); w.need = true;
+      if (hit >= 0 && !fromLegend) showTip(w, safeTip(w.items[hit].tip), px, py); else hideTip(w);
+    });
+  }
+  Donut.prototype.setData = function(m) {
+    var labels = arr(m.labels), values = arr(m.values), tips = arr(m.tips), items = [], tot = 0, mx = 0, i;
+    for (i = 0; i < labels.length; i++) { var v = Math.max(0, +values[i] || 0); tot += v; mx = Math.max(mx, v); }
+    for (i = 0; i < labels.length; i++) {
+      var vv = Math.max(0, +values[i] || 0);
+      items.push({ label: String(labels[i]), v: vv, share: tot ? vv / tot : 0, tip: tips[i] || '', col: SLICE_COLORS[i % SLICE_COLORS.length] });
+    }
+    this.items = items; this.max = mx || 1; this.total = tot;
+    this.cval = m.center_value !== undefined ? String(m.center_value) : fmtNum(tot); this.clab = m.center_label || '';
+    while (this.pop.length < items.length) this.pop.push(0);
+    setEmpty(this, items.length && tot > 0, m.empty);
+    this.t0 = performance.now(); this.anim = !reduce; this.need = true; this.dirtySize = true; this.hover = -1; hideTip(this);
+  };
+  Donut.prototype.restart = function(now) { this.t0 = now; this.anim = !reduce; this.need = true; };
+  Donut.prototype.layout = function() {
+    var S = { cx: 0, cy: 0.1, cz: 0, dist: 7, f: 7 };
+    this.S = S;
+    this.legendW = this.W >= 520 ? Math.min(230, this.W * 0.38) : 0;
+    var R = 1.18, corners = [];
+    for (var a = 0; a < 6.3; a += 0.5) { corners.push([R * Math.cos(a), 0, R * Math.sin(a)]); corners.push([R * Math.cos(a), 0.7, R * Math.sin(a)]); }
+    this.F = fit(S, corners, [0], [0.7, 0.95, 1.2], { x: 6, y: 4, w: this.W - this.legendW - 12, h: this.H - 8 });
+  };
+  Donut.prototype.draw = function(now) {
+    var ctx = this.ctx, W = this.W, H = this.H, S = this.S, F = this.F, items = this.items, self = this, i, j;
+    var el = now - this.t0, total = 1300, animating = this.anim && el < total + 40, t = reduce ? 1 : easeOut(clamp(el / 1150, 0, 1));
+    if (el >= total) this.anim = false;
+    var idle = !reduce && !this.dragging && this.hover < 0 && Date.now() - (this.idleAt || 0) > 1500;
+    if (idle) this.spin += 0.0035;
+    var cam = camOf(S, 0, this.pitch);
+    function P(x, y, z) { var q = cam.P(x, y, z); q.px = F.ox + q.sx * F.k; q.py = F.oy + q.sy * F.k; return q; }
+    ctx.clearRect(0, 0, W, H);
+    var Ro = 1.0, Ri = 0.6, gap = items.length > 1 ? 0.014 : 0, starts = [], acc = 0;
+    items.forEach(function(it) { starts.push(acc); acc += it.share; });
+    // floor glow
+    var c0 = P(0, 0, 0), c1 = P(Ro * 1.25, 0, 0), rx = Math.abs(c1.px - c0.px), ry = rx * Math.sin(this.pitch);
+    var fg = ctx.createRadialGradient(c0.px, c0.py, 0, c0.px, c0.py, rx * 1.1); fg.addColorStop(0, 'rgba(34,211,238,.20)'); fg.addColorStop(1, 'rgba(34,211,238,0)');
+    ctx.save(); ctx.translate(0, 0); ctx.fillStyle = fg; ctx.beginPath(); ctx.ellipse(c0.px, c0.py + 6, rx * 1.15, ry * 1.15, 0, 0, 7); ctx.fill(); ctx.restore();
+    // geometry
+    var polys = [], STEP = 0.1;
+    items.forEach(function(it, k) {
+      this.pop[k] = lerp(this.pop[k] || 0, this.hover === k ? 1 : 0, 0.18);
+      if (Math.abs(this.pop[k] - (this.hover === k ? 1 : 0)) > 0.01) this.need = true;
+    }, this);
+    items.forEach(function(it, k) {
+      var s0 = starts[k] * t, s1 = (starts[k] + it.share) * t;
+      var a0 = self.spin + s0 * 6.283185 + gap, a1 = self.spin + s1 * 6.283185 - gap;
+      if (a1 - a0 < 0.002) return;
+      var pop = self.pop[k] || 0, hgt = (0.2 + 0.26 * Math.sqrt(it.v / self.max)) * (0.35 + 0.65 * t) + pop * 0.07, am = (a0 + a1) / 2;
+      var ox = Math.cos(am) * 0.09 * pop, oz = Math.sin(am) * 0.09 * pop;
+      var col = it.col, nSeg = Math.max(1, Math.ceil((a1 - a0) / STEP));
+      function pt(r, a, y) { return [r * Math.cos(a) + ox, y, r * Math.sin(a) + oz]; }
+      for (j = 0; j < nSeg; j++) {
+        var b0 = lerp(a0, a1, j / nSeg), b1 = lerp(a0, a1, (j + 1) / nSeg), bm = (b0 + b1) / 2, nx = Math.cos(bm), nz = Math.sin(bm);
+        polys.push({ v: [pt(Ri, b0, hgt), pt(Ro, b0, hgt), pt(Ro, b1, hgt), pt(Ri, b1, hgt)], n: [0, 1, 0], col: shade(col, 0.1), o: k, seam: true });
+        polys.push({ v: [pt(Ro, b0, 0), pt(Ro, b1, 0), pt(Ro, b1, hgt), pt(Ro, b0, hgt)], n: [nx, 0, nz], col: col, o: k, vgrad: true, seam: true });
+        polys.push({ v: [pt(Ri, b1, 0), pt(Ri, b0, 0), pt(Ri, b0, hgt), pt(Ri, b1, hgt)], n: [-nx, 0, -nz], col: col, o: k, vgrad: true, seam: true });
+      }
+      polys.push({ v: [pt(Ri, a0, 0), pt(Ro, a0, 0), pt(Ro, a0, hgt), pt(Ri, a0, hgt)], n: [Math.sin(a0), 0, -Math.cos(a0)], col: col, o: k, seam: true });
+      polys.push({ v: [pt(Ro, a1, 0), pt(Ri, a1, 0), pt(Ri, a1, hgt), pt(Ro, a1, hgt)], n: [-Math.sin(a1), 0, Math.cos(a1)], col: col, o: k, seam: true });
+    });
+    drawPolys(this, polys, cam, F, this.hover, true);
+    // centre read-out
+    var cc = P(0, 0.02, 0);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#F8FAFC'; ctx.font = '600 ' + Math.round(clamp(rx * 0.30, 16, 30)) + 'px ' + numFont();
+    ctx.fillText(this.hover >= 0 ? fmtNum(items[this.hover].v) : this.cval, cc.px, cc.py - 5);
+    ctx.fillStyle = '#8FA3BB'; ctx.font = '11.5px ' + fontFamily();
+    ctx.fillText(this.hover >= 0 ? Math.round(items[this.hover].share * 100) + '% of ' + this.clab.replace(/ in view$/, '') : this.clab, cc.px, cc.py + 16);
+    // legend
+    this.legend = [];
+    if (this.legendW) {
+      var lx = W - this.legendW + 6, rowH = 26, ly = Math.max(10, (H - items.length * rowH) / 2);
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      items.forEach(function(it, k) {
+        var y = ly + k * rowH, hot = k === self.hover;
+        if (hot) { ctx.fillStyle = 'rgba(148,163,184,.12)'; ctx.beginPath(); ctx.roundRect ? ctx.roundRect(lx - 6, y, self.legendW - 6, rowH - 2, 8) : ctx.rect(lx - 6, y, self.legendW - 6, rowH - 2); ctx.fill(); }
+        ctx.fillStyle = rgb(it.col); ctx.beginPath(); ctx.arc(lx + 5, y + rowH / 2 - 1, 5, 0, 7); ctx.fill();
+        ctx.font = '12.5px ' + fontFamily(); ctx.fillStyle = hot ? '#FFFFFF' : '#CBD5E1';
+        ctx.fillText(ellipsize(ctx, it.label, self.legendW - 78), lx + 18, y + rowH / 2 - 1);
+        ctx.textAlign = 'right'; ctx.fillStyle = hot ? '#FFFFFF' : '#8FA3BB'; ctx.font = '600 12px ' + fontFamily();
+        ctx.fillText((it.share >= 0.1 ? Math.round(it.share * 100) : (Math.round(it.share * 1000) / 10)) + '%', lx + self.legendW - 14, y + rowH / 2 - 1);
+        ctx.textAlign = 'left';
+        self.legend.push({ i: k, x: lx - 6, y: y, w: self.legendW - 6, h: rowH - 2 });
+      });
+    }
+    this.need = animating || this.dragging || idle || this.hover >= 0 || this.pop.some(function(v, k) { return Math.abs(v - (self.hover === k ? 1 : 0)) > 0.01; });
+  };
+
+  // ---------- registry + loop ----------
+  var CTORS = { runway: Runway, bars: HBars, donut: Donut };
+  function get(id, Ctor) {
+    var el = document.getElementById(id); if (!el) return null;
+    for (var i = 0; i < widgets.length; i++) if (widgets[i].el === el) return widgets[i];
+    var w = new Ctor(el); widgets.push(w); return w;
+  }
+  function dispatch(kind, msg) {
+    var w = get(msg.id, CTORS[kind]);
+    if (!w) { pending[msg.id] = { kind: kind, msg: msg }; return; }
+    w.setData(msg);
+  }
+  var lastTick = 0;
+  function loop(now) {
+    for (var id in pending) { var p = pending[id]; if (document.getElementById(id)) { delete pending[id]; dispatch(p.kind, p.msg); } }
+    if (now - lastTick > 16) {
+      lastTick = now;
+      widgets.forEach(function(w) {
+        if (!visible(w)) { w.wasVis = false; return; }
+        if (!sizeCanvas(w)) return;
+        if (!w.wasVis) { w.wasVis = true; if (w.items.length || (w.cells && w.cells.length)) w.restart(now); }
+        if (w.need || w.dirtySize) {
+          if (w.dirtySize) { w.layout(); w.dirtySize = false; }
+          w.draw(now);
+        }
+      });
+    }
+    requestAnimationFrame(loop);
+  }
+  function register() {
+    if (registered || !(window.Shiny && Shiny.addCustomMessageHandler)) return;
+    registered = true;
+    Shiny.addCustomMessageHandler('dcRunway', function(m) { dispatch('runway', m); });
+    Shiny.addCustomMessageHandler('dcBars3d', function(m) { dispatch('bars', m); });
+    Shiny.addCustomMessageHandler('dcDonut3d', function(m) { dispatch('donut', m); });
+  }
+  function init() {
+    register();
+    if (window.jQuery && jQuery.fn && jQuery.fn.on) jQuery(document).on('shiny:connected', register);
+    window.addEventListener('resize', function() { widgets.forEach(function(w) { w.dirtySize = true; w.need = true; }); });
+    if (window.ResizeObserver) {
+      var ro = new ResizeObserver(function(es) { es.forEach(function(e) { widgets.forEach(function(w) { if (w.el === e.target) { w.dirtySize = true; w.need = true; } }); }); });
+      setInterval(function() { widgets.forEach(function(w) { if (!w.ro) { w.ro = true; ro.observe(w.el); } }); }, 500);
+    }
+    requestAnimationFrame(loop);
+  }
+  window.dc3d = { dispatch: dispatch };
+  if (window.jQuery && jQuery.fn && jQuery.fn.jquery) { jQuery(init); } else { document.addEventListener('DOMContentLoaded', init); }
+})();
+
 )---"
 
 UX_JS <- r"---(
@@ -5846,7 +6568,7 @@ ui <- page_sidebar(
     warning = "#F59E0B",
     danger = "#EF4444",
     base_font = font_google("Inter", local = TRUE),
-    heading_font = font_google("Space Grotesk", local = TRUE)
+    heading_font = font_google("Sora", wght = "400..700", local = TRUE)
   ),
   
   tags$head(
@@ -5863,7 +6585,9 @@ ui <- page_sidebar(
     tags$style(HTML(UX_CSS)),
     tags$script(HTML(UX_JS)),
     tags$style(HTML(ELEVATE_CSS)),
-    tags$script(HTML(ELEVATE_JS))
+    tags$script(HTML(ELEVATE_JS)),
+    tags$style(HTML(VIZ3D_CSS)),
+    tags$script(HTML(VIZ3D_JS))
   ),
   
   # Spinners while outputs recalculate (needs bslib 0.7+, skipped otherwise)
@@ -6093,10 +6817,12 @@ ui <- page_sidebar(
       layout_columns(
         col_widths = c(7, 5),
         card(
-          card_title("ranking-star", "Top operators", "By estimated MW in view"),
-          plotlyOutput("top_operators_chart", height = "330px")
+          class = "viz-card",
+          card_title("ranking-star", "Top operators", "By estimated MW in view. Hover a bar for detail"),
+          div(id = "top_ops3d", style = "height:340px")
         ),
         card(
+          class = "viz-card",
           card_header(
             class = "dc-card-head",
             span(class = "dc-card-ic", icon("globe")),
@@ -6107,7 +6833,8 @@ ui <- page_sidebar(
                              choices = c("Country" = "country", "City" = "city"),
                              selected = "country", inline = TRUE))
           ),
-          plotlyOutput("share_chart", height = "330px")
+          div(id = "share3d", style = "height:340px"),
+          div(class = "globe-hint", tags$i(), "Drag to spin. Hover a slice.")
         )
       ),
       
@@ -6144,17 +6871,30 @@ ui <- page_sidebar(
             hint = "Different sites (operator + market) with upcoming capacity in view.")
       ),
       
-      card(
-        full_screen = TRUE,
-        card_title("map-location-dot", "Upcoming capacity map",
-                   "Each dot is one site and quarter. Hover for the MW range."),
-        leafletOutput("pipeline_map", height = 560)
+      layout_columns(
+        col_widths = c(5, 7),
+        card(
+          class = "globe-card globe-amber viz-card",
+          full_screen = TRUE,
+          card_title("globe", "Where capacity is coming",
+                     "Drag to rotate. Dot size = MW arriving"),
+          plotlyOutput("pipeline_globe", height = "560px"),
+          div(class = "globe-hint", tags$i(), "Slowly rotating. Hover to pause.")
+        ),
+        card(
+          full_screen = TRUE,
+          card_title("map-location-dot", "Upcoming capacity map",
+                     "Each dot is one site and quarter. Hover for the MW range."),
+          leafletOutput("pipeline_map", height = 560)
+        )
       ),
       
       card(
-        card_title("chart-column", "Upcoming capacity by quarter",
-                   "Hover a bar to see the operator breakdown and MW range"),
-        plotlyOutput("pipeline_quarter_chart", height = "380px")
+        class = "viz-card",
+        card_title("chart-column", "Capacity runway",
+                   "Operators by quarter, MW as height. The amber line is the running total"),
+        div(id = "runway3d", style = "height:500px"),
+        div(class = "globe-hint", tags$i(), "Drag to rotate. Double-click to reset.")
       ),
       
       card(
@@ -7882,34 +8622,40 @@ main_server <- function(input, output, session) {
         )
       )
     
-    axis_grid <- list(showgrid = TRUE, gridcolor = "rgba(148,163,184,0.10)", gridwidth = 0.5, dtick = 30)
-    
-    plot_ly(
-      df, type = "scattergeo", mode = "markers",
-      lat = ~Latitude, lon = ~Longitude, text = ~hover, hoverinfo = "text",
-      marker = list(
-        size = ~dot, sizemode = "diameter", color = ~MW,
-        colorscale = list(c(0, "#1E3A8A"), c(0.5, "#22D3EE"), c(1, "#E0F2FE")),
-        opacity = 0.92, line = list(color = "rgba(255,255,255,0.75)", width = 1)
-      )
-    ) %>%
-      dark_plot(
-        geo = list(
-          projection = list(type = "orthographic",
-                            rotation = list(lon = df$Longitude[which.max(df$MW)], lat = 22, roll = 0)),
-          showland = TRUE, landcolor = "#13202F",
-          showocean = TRUE, oceancolor = "#070C14",
-          showcountries = TRUE, countrycolor = "rgba(148,163,184,0.28)",
-          showcoastlines = TRUE, coastlinecolor = "rgba(125,211,252,0.45)", coastlinewidth = 0.8,
-          showlakes = FALSE, showframe = FALSE, bgcolor = "rgba(0,0,0,0)",
-          lonaxis = axis_grid, lataxis = axis_grid
-        ),
-        margin = list(l = 0, r = 0, t = 0, b = 0),
-        showlegend = FALSE
-      )
+    globe_plot(df, GLOBE_SCALE_CYAN)
   })
   
-  output$top_operators_chart <- renderPlotly({
+  # ---- Same globe for the Upcoming Capacity tab: MW arriving, amber ----
+  output$pipeline_globe <- renderPlotly({
+    df <- pipeline_map_df()
+    if (nrow(df) == 0) return(empty_plot("No upcoming capacity matches the current search and filters."))
+    
+    df <- df %>%
+      filter(!is.na(map_base_lat), !is.na(map_base_lng), !is.na(MW_available), MW_available > 0) %>%
+      group_by(Latitude = map_base_lat, Longitude = map_base_lng) %>%
+      summarise(
+        MW = sum(MW_available, na.rm = TRUE),
+        Entries = n(),
+        Operators = n_distinct(Operator, na.rm = TRUE),
+        First = Quarter[order(Quarter_Date)][1],
+        Last = Quarter[order(Quarter_Date, decreasing = TRUE)][1],
+        Place = paste(na.omit(unique(c(first(City_clean), first(Country)))), collapse = ", "),
+        .groups = "drop"
+      )
+    
+    if (nrow(df) == 0) return(empty_plot("No upcoming capacity matches the current search and filters."))
+    
+    df$hover <- paste0(
+      "<b>", df$Place, "</b><br>", fmt_mw(round(df$MW, 1)), " MW arriving<br>",
+      if_else(is.na(df$First), "", if_else(df$First == df$Last, df$First, paste0(df$First, " to ", df$Last))),
+      "<br>", df$Entries, if_else(df$Entries == 1L, " entry", " entries"), " / ",
+      df$Operators, if_else(df$Operators == 1L, " operator", " operators")
+    )
+    globe_plot(df, GLOBE_SCALE_AMBER)
+  })
+  
+  # ---- Top operators: animated 3D bars ----
+  observe({
     df <- filtered() %>%
       filter(!is.na(Capacity_MW_est), Capacity_MW_est > 0) %>%
       mutate(
@@ -7927,36 +8673,19 @@ main_server <- function(input, output, session) {
       arrange(desc(MW)) %>%
       slice_head(n = 10)
     
-    if (nrow(df) == 0) return(empty_plot("No capacity matches the current search and filters."))
+    if (nrow(df) == 0) {
+      send_bars3d(session, "top_ops3d", empty = "No capacity matches the current search and filters.")
+      return()
+    }
     
-    df <- df %>%
-      mutate(
-        Operator = factor(Operator, levels = rev(Operator)),
-        span = mw_span_txt(MW_lo, MW_hi),
-        hover = paste0(
-          "<b>", Operator, "</b><br>", fmt(MW), " MW est. across ",
-          Sites, if_else(Sites == 1L, " site", " sites"),
-          if_else(nzchar(span), paste0("<br>Range: ", span, " MW"), "")
-        )
-      )
-    
-    plot_ly(
-      df, x = ~MW, y = ~Operator, type = "bar", orientation = "h",
-      text = ~fmt(MW), textposition = "outside", cliponaxis = FALSE,
-      textfont = list(color = "#CBD5E1"),
-      hovertext = ~hover,
-      hoverinfo = "text",
-      marker = list(color = ~MW,
-                    colorscale = list(c(0, "#2563EB"), c(1, "#22D3EE")),
-                    showscale = FALSE)
-    ) %>%
-      dark_plot(
-        xaxis = list(title = NULL, gridcolor = "#1E2A3A", zeroline = FALSE,
-                     tickfont = list(color = "#94A3B8")),
-        yaxis = list(title = NULL, tickfont = list(color = "#CBD5E1")),
-        margin = list(l = 10, r = 50, t = 10, b = 30),
-        showlegend = FALSE
-      )
+    span <- mw_span_txt(df$MW_lo, df$MW_hi)
+    tips <- paste0(
+      "<b>", df$Operator, "</b><br>", fmt(df$MW), " MW est. across ",
+      df$Sites, if_else(df$Sites == 1L, " site", " sites"),
+      if_else(nzchar(span), paste0("<br>Range: ", span, " MW"), "")
+    )
+    send_bars3d(session, "top_ops3d", labels = df$Operator, values = df$MW,
+                vlabels = fmt(df$MW), tips = tips)
   })
   
   # ---- Capacity share donut: by country OR by city ----
@@ -7977,7 +8706,8 @@ main_server <- function(input, output, session) {
     if (identical(input$donut_by, "city")) "Capacity by city" else "Capacity by country"
   })
   
-  output$share_chart <- renderPlotly({
+  # ---- Capacity share: extruded 3D donut ----
+  observe({
     by_city <- identical(input$donut_by, "city")
     
     df <- filtered() %>%
@@ -8007,7 +8737,10 @@ main_server <- function(input, output, session) {
       ) %>%
       arrange(desc(MW))
     
-    if (nrow(df) == 0) return(empty_plot("No capacity matches the current search and filters."))
+    if (nrow(df) == 0) {
+      send_donut3d(session, "share3d", empty = "No capacity matches the current search and filters.")
+      return()
+    }
     
     if (nrow(df) > 7) {
       tail_rows <- df[8:nrow(df), ]
@@ -8023,27 +8756,12 @@ main_server <- function(input, output, session) {
     span <- mw_span_txt(df$MW_lo, df$MW_hi)
     df$range_line <- ifelse(nzchar(span), paste0("Range: ", span, " MW"), "")
     
-    cols <- c("#22D3EE", "#3B82F6", "#6366F1", "#A78BFA", "#2DD4BF",
-              "#F59E0B", "#60A5FA", "#64748B")[seq_len(nrow(df))]
-    
-    plot_ly(
-      df, labels = ~Label, values = ~MW, type = "pie", hole = 0.62,
-      sort = FALSE, direction = "clockwise",
-      textinfo = "none",
-      text = ~range_line,
-      hovertemplate = "<b>%{label}</b><br>%{value:,.0f} MW (%{percent})<br>%{text}<extra></extra>",
-      marker = list(colors = cols, line = list(color = "#0F1620", width = 2))
-    ) %>%
-      dark_plot(
-        showlegend = TRUE,
-        legend = list(font = list(color = "#CBD5E1", size = 12)),
-        annotations = list(list(
-          text = paste0("<b>", fmt(sum(df$MW)), "</b><br><span style='font-size:11px;color:#8394AB'>MW in view</span>"),
-          x = 0.5, y = 0.5, xref = "paper", yref = "paper", showarrow = FALSE,
-          font = list(size = 24, color = "#F8FAFC", family = "Space Grotesk, Inter, sans-serif")
-        )),
-        margin = list(l = 10, r = 10, t = 10, b = 10)
-      )
+    tips <- paste0(
+      "<b>", df$Label, "</b><br>", fmt(df$MW), " MW (", round(100 * df$MW / sum(df$MW)), "%)",
+      if_else(nzchar(span), paste0("<br>Range: ", span, " MW"), "")
+    )
+    send_donut3d(session, "share3d", labels = df$Label, values = df$MW, tips = tips,
+                 center_value = fmt(sum(df$MW)), center_label = "MW in view")
   })
   
   # ==========================================================
@@ -8363,92 +9081,68 @@ main_server <- function(input, output, session) {
   # UPCOMING CAPACITY BY QUARTER
   # ==========================================================
   
-  output$pipeline_quarter_chart <- renderPlotly({
-    # Rows without a readable quarter cannot be placed on the time axis
-    df <- filtered_pipeline() %>% filter(!is.na(Quarter_Date))
+  # ---- Capacity runway: operators x quarters, drawn as a 3D skyline ----
+  observe({
+    df <- filtered_pipeline() %>% filter(!is.na(Quarter_Date), !is.na(MW_available))
     
     if (nrow(df) == 0) {
-      return(empty_plot("No upcoming capacity matches the current search and filters."))
+      send_runway(session, "runway3d", empty = "No upcoming capacity matches the current search and filters.")
+      return()
     }
     
     df <- df %>%
       mutate(
         Operator = if_else(is.na(Operator) | Operator == "", "Unknown operator", Operator),
         MW_lo = coalesce(MW_min, MW_available),
-        MW_hi = coalesce(MW_max, MW_available)
+        MW_hi = coalesce(MW_max, MW_available),
+        QLabel = quarter_label(Quarter_Date)
       )
     
     # Every quarter between the first and last one in view, so gaps show as empty
     all_dates <- seq(min(df$Quarter_Date), max(df$Quarter_Date), by = "3 months")
+    q_labels <- quarter_label(all_dates)
     
-    quarter_totals <- df %>%
-      group_by(Quarter) %>%
+    # Biggest seven operators get their own row, the rest share one
+    ranked <- df %>% group_by(Operator) %>% summarise(MW = sum(MW_available, na.rm = TRUE), .groups = "drop") %>%
+      arrange(desc(MW))
+    keep <- head(ranked$Operator, 7)
+    df <- df %>% mutate(Row = if_else(Operator %in% keep, Operator, "Other operators"))
+    
+    # Front row = soonest to deliver, so the runway reads front to back
+    row_order <- df %>%
+      group_by(Row) %>%
+      summarise(first = min(Quarter_Date), MW = sum(MW_available, na.rm = TRUE), .groups = "drop") %>%
+      mutate(is_other = Row == "Other operators") %>%
+      arrange(is_other, first, desc(MW))
+    
+    cells <- df %>%
+      group_by(Row, QLabel) %>%
       summarise(
         MW = sum(MW_available, na.rm = TRUE),
         MW_lo = sum(MW_lo, na.rm = TRUE),
         MW_hi = sum(MW_hi, na.rm = TRUE),
-        .groups = "drop"
-      )
-    
-    operator_breakdown <- df %>%
-      group_by(Quarter, Quarter_Date, Operator) %>%
-      summarise(
-        MW = sum(MW_available, na.rm = TRUE),
-        MW_lo = sum(MW_lo, na.rm = TRUE),
-        MW_hi = sum(MW_hi, na.rm = TRUE),
-        .groups = "drop"
+        Entries = n(), .groups = "drop"
       ) %>%
-      mutate(
-        span = mw_span_txt(MW_lo, MW_hi),
-        line = paste0(
-          "<b>", Operator, "</b>: ", fmt_mw(MW), " MW",
-          if_else(nzchar(span), paste0(" (", span, ")"), "")
-        )
-      ) %>%
-      arrange(Quarter_Date, desc(MW)) %>%
-      group_by(Quarter) %>%
-      summarise(Breakdown = paste0(line, collapse = "<br>"), .groups = "drop")
+      mutate(r = match(Row, row_order$Row) - 1L, c = match(QLabel, q_labels) - 1L) %>%
+      filter(!is.na(c), MW > 0)
     
-    chart_data <- tibble(Quarter = quarter_label(all_dates)) %>%
-      left_join(quarter_totals, by = "Quarter") %>%
-      left_join(operator_breakdown, by = "Quarter") %>%
-      mutate(
-        MW = coalesce(MW, 0),
-        total_span = mw_span_txt(MW_lo, MW_hi),
-        bar_label = if_else(MW > 0, format(round(MW, 1), big.mark = ","), ""),
-        hover = paste0(
-          "<b>", Quarter, "</b>",
-          "<br><b>Total: ", format(round(MW, 1), big.mark = ","), " MW</b>",
-          if_else(!is.na(total_span) & nzchar(total_span),
-                  paste0("<br>Range: ", total_span, " MW"), ""),
-          if_else(is.na(Breakdown), "", paste0("<br><br>", Breakdown))
-        )
-      )
+    q_totals <- vapply(q_labels, function(q) sum(df$MW_available[df$QLabel == q], na.rm = TRUE), numeric(1))
+    cum <- cumsum(q_totals)
     
-    plot_ly(
-      data = chart_data,
-      x = ~Quarter, y = ~MW, type = "bar",
-      text = ~bar_label,
-      textposition = "outside", cliponaxis = FALSE,
-      textfont = list(color = "#CBD5E1"),
-      hovertext = ~hover,
-      hoverinfo = "text",
-      marker = list(color = "#3B82F6")
-    ) %>%
-      dark_plot(
-        xaxis = list(
-          title = NULL, type = "category",
-          categoryorder = "array", categoryarray = chart_data$Quarter,
-          tickfont = list(color = "#CBD5E1"), gridcolor = "#1E2A3A", linecolor = "#2A3A50"
-        ),
-        yaxis = list(
-          title = list(text = "Upcoming capacity (MW)", font = list(color = "#CBD5E1")),
-          tickfont = list(color = "#CBD5E1"), gridcolor = "#1E2A3A", zerolinecolor = "#2A3A50"
-        ),
-        hovermode = "closest",
-        margin = list(l = 65, r = 30, t = 30, b = 60),
-        showlegend = FALSE
-      )
+    span <- mw_span_txt(cells$MW_lo, cells$MW_hi)
+    tips <- paste0(
+      "<b>", cells$Row, "</b><br>", cells$QLabel, "<br>",
+      fmt_mw(round(cells$MW, 2)), " MW", if_else(nzchar(span), paste0(" (", span, ")"), ""),
+      "<br>", cells$Entries, if_else(cells$Entries == 1L, " entry", " entries"),
+      "<br>Running total by ", cells$QLabel, ": ", fmt_mw(round(cum[cells$c + 1L], 1)), " MW"
+    )
+    
+    send_runway(
+      session, "runway3d",
+      quarters = q_labels, rows = row_order$Row, r = cells$r, c = cells$c, mw = cells$MW,
+      tips = tips, cum = cum,
+      other_row = if (any(row_order$is_other)) which(row_order$is_other) - 1L else -1L
+    )
   })
   
   # ==========================================================
