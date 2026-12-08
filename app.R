@@ -5469,14 +5469,15 @@ $(function() {
       .on('mousedown touchstart', sel, function() { paused[id] = true; });
   });
   function tick(ts) {
-    if (!reduce && !document.hidden && window.Plotly && ts - last > 45) {
+    if (!reduce && !document.hidden && window.Plotly && ts - last > 70) {
       last = ts;
       IDS.forEach(function(id) {
         var el = document.getElementById(id);
         if (!el || paused[id] || Date.now() <= (resumeAt[id] || 0) || el.offsetParent === null) return;
+        var gr = el.getBoundingClientRect(); if (gr.bottom < 0 || gr.top > (window.innerHeight || 800)) return;
         if (el.layout && el.layout.geo && el.layout.geo.projection) {
           var rot = el.layout.geo.projection.rotation || {};
-          Plotly.relayout(el, { 'geo.projection.rotation.lon': ((rot.lon || 0) + 0.32 + 540) % 360 - 180 });
+          Plotly.relayout(el, { 'geo.projection.rotation.lon': ((rot.lon || 0) + 0.5 + 540) % 360 - 180 });
         }
       });
     }
@@ -5502,6 +5503,11 @@ $(function() {
 )---"
 
 VIZ3D_CSS <- r"---(
+/* performance: backdrop blur re-composites every frame behind animated content */
+.bslib-page-sidebar > header, .bslib-page-title, .pill, .nav-tabs, .leaflet-control-layers, .leaflet-popup-content-wrapper, .dc-legend, .info.legend, .dc3d-tip {
+  -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
+}
+.bslib-page-sidebar > header, .bslib-page-title, .nav-tabs { background-color: rgba(10,16,24,.96) !important; }
 /* ---------- 3D charts: host box, tooltip, card framing ---------- */
 .dc3d { position: relative; width: 100%; overflow: hidden; }
 .dc3d canvas { display: block; touch-action: none; cursor: grab; }
@@ -5559,7 +5565,7 @@ VIZ3D_JS <- r"---(
 (function() {
   'use strict';
   var reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-  var DPR = Math.min(window.devicePixelRatio || 1, 2);
+  var DPR = Math.min(window.devicePixelRatio || 1, 1.5);
   var widgets = [], pending = {}, registered = false;
 
   function arr(v) { return Array.isArray(v) ? v : (v === null || v === undefined ? [] : [v]); }
@@ -5701,7 +5707,11 @@ VIZ3D_JS <- r"---(
     w.tip.style.left = Math.max(6, left) + 'px'; w.tip.style.top = Math.max(6, top) + 'px';
   }
   function hideTip(w) { w.tip.style.display = 'none'; }
-  function visible(w) { return w.el.offsetParent !== null && !document.hidden; }
+  function visible(w) {
+    if (w.el.offsetParent === null || document.hidden) return false;
+    var r = w.el.getBoundingClientRect();
+    return r.bottom > -40 && r.top < (window.innerHeight || 800) + 40;
+  }
   function setEmpty(w, n, msg) {
     w.empty.textContent = n ? '' : (msg || 'Nothing to show for the current filters.');
     w.empty.style.display = n ? 'none' : 'block';
@@ -6112,7 +6122,8 @@ VIZ3D_JS <- r"---(
   var lastTick = 0;
   function loop(now) {
     for (var id in pending) { var p = pending[id]; if (document.getElementById(id)) { delete pending[id]; dispatch(p.kind, p.msg); } }
-    if (now - lastTick > 16) {
+    var gap = widgets.some(function(w) { return w.dragging; }) ? 14 : 30;
+    if (now - lastTick > gap) {
       lastTick = now;
       widgets.forEach(function(w) {
         if (!visible(w)) { w.wasVis = false; return; }
@@ -6150,246 +6161,779 @@ VIZ3D_JS <- r"---(
 )---"
 
 BBSPLASH_CSS <- r"---(
-/* ---------- Launch animation ---------- */
-html.bb-splash-on { background: #060A10 !important; }
+/* ---------- Launch animation (globe, byte-built logo, fly-in, byte burst) ----------
+   Everything here is scoped to #bb-splash, or named bbs-* / bb-*, so it cannot clash with the app's own CSS.
+   The splash is a full-screen layer. While it is up, the real page is hidden (visibility only, so
+   its layout still exists and the animation can measure where the bytes should land). */
+html.bb-splash-on { background: #040914 !important; }
 html.bb-splash-on, html.bb-splash-on body { overflow: hidden !important; }
-html.bb-splash-on body > *:not(#bb-splash) { visibility: hidden !important; }
-html.bb-splash-on #bb-splash { display: flex !important; visibility: visible !important; }
-#bb-splash {
-  position: fixed; inset: 0; z-index: 2147483000; display: flex; align-items: center; justify-content: center;
-  background: #060A10; cursor: pointer; opacity: 1;
-}
-#bb-splash .bbs-glow {
-  position: absolute; inset: 0; pointer-events: none;
-  background:
-    radial-gradient(620px 340px at 50% 50%, rgba(34,211,238,.13), transparent 70%),
-    radial-gradient(900px 480px at 50% 62%, rgba(59,130,246,.10), transparent 72%);
-  opacity: 0; animation: bbsGlow 1.6s ease-out .1s forwards;
-}
-@keyframes bbsGlow { to { opacity: 1; } }
-#bb-splash .bbs-stage { position: relative; display: none; flex-direction: column; align-items: center; }
-#bb-splash.bbs-ready .bbs-stage { display: flex; }
-@keyframes bbsSweep { to { transform: translateX(120%); } }
-@keyframes bbsDraw { to { stroke-dashoffset: 0; } }
-@keyframes bbsPop { from { opacity: 0; } to { opacity: 1; } }
-#bb-splash .bbs-hello {
-  position: relative; min-height: 30px; font: 600 22px/30px 'Sora', 'Inter', system-ui, sans-serif; color: #EAF2FF; letter-spacing: .005em;
-  text-shadow: 0 0 24px rgba(34,211,238,.35); opacity: 0; transform: translateY(8px);
-}
-#bb-splash .bbs-hello-on { animation: bbsHello .75s cubic-bezier(.2,.75,.2,1) forwards; }
-@keyframes bbsHello { to { opacity: 1; transform: none; } }
-#bb-splash .bbs-tag {
-  margin-top: 8px; position: relative; font: 500 13px/1 'Sora', 'Inter', system-ui, sans-serif; letter-spacing: .18em; text-indent: .18em;
-  color: #8FA3BB; opacity: 0; transform: translateY(6px);
-}
-#bb-splash.bbs-show .bbs-tag { animation: bbsTag .7s ease-out .55s forwards; }
-@keyframes bbsTag { to { opacity: 1; transform: none; } }
-#bb-splash .bbs-skip { position: absolute; bottom: 22px; left: 0; right: 0; text-align: center; font: 12px Inter, system-ui, sans-serif; color: #5B6B80; opacity: 0; animation: bbsPop .6s ease-out 1.2s forwards; }
-#bb-splash.bbs-out { animation: bbsOut .65s ease-in forwards; }
-#bb-splash.bbs-out-fast { animation: bbsOut .25s ease-in forwards; }
-@keyframes bbsOut { to { opacity: 0; transform: scale(1.04); } }
-#bb-splash.bbs-reduce .bbs-tag, #bb-splash.bbs-reduce .bbs-skip, #bb-splash.bbs-reduce .bbs-hello-on { opacity: 1; animation: none; transform: none; }
+html.bb-splash-on:not(.bb-reveal) body > *:not(#bb-splash):not(#bb-fx) { visibility: hidden !important; }
+/* The cards wait (invisible) until the bytes arrive, then rise into place */
+html.bb-reveal:not(.bb-rise) :is(.kpi, .card) { opacity: 0 !important; }
+html.bb-rise :is(.kpi, .card) { animation: bbsCardIn .85s cubic-bezier(.2,.8,.2,1) backwards; animation-delay: calc(var(--bbs-i, 0) * 70ms); }
+@keyframes bbsCardIn { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
 
-#bb-splash .bbs-cv { display: block; }
+#bb-splash {
+  --ink: #040914; --panel: #0a1534; --line: rgba(143,190,255,.15); --fg: #e8f0ff; --mut: #8da2c8;
+  --sky: #8fd3ff; --azure: #3e86ff; --deep: #1a3fa0; --amber: #fdbe02;
+  --c-amer: #2878fd; --c-latam: #fd4135; --c-emea: #11ad47; --c-apac: #fdbe02;   /* the logo's four bar colors = the four regions */
+  --display: 'Sora', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --body: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --k: 1;                                   /* time multiplier for every CSS delay and duration (1 = normal speed) */
+  position: fixed; inset: 0; z-index: 2147483000; overflow: hidden; display: flex; visibility: visible;
+  color: var(--fg); font: 400 14px/1.5 var(--body); -webkit-font-smoothing: antialiased; text-align: left;
+  background: radial-gradient(110% 90% at 70% 50%, #0d2557 0%, #07122c 45%, #030710 100%);
+  transition: opacity calc(.55s * var(--k)) ease;
+}
+#bb-splash, #bb-splash *, #bb-splash *::before, #bb-splash *::after { box-sizing: border-box; }
+#bb-splash button { font: inherit; color: inherit; }
+#bb-splash :focus-visible { outline: 2px solid var(--sky); outline-offset: 2px; }
+#bb-splash::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background-image: linear-gradient(rgba(143,190,255,.06) 1px, transparent 1px), linear-gradient(90deg, rgba(143,190,255,.06) 1px, transparent 1px);
+  background-size: 56px 56px; -webkit-mask-image: radial-gradient(70% 70% at 68% 50%, #000, transparent); mask-image: radial-gradient(70% 70% at 68% 50%, #000, transparent);
+}
+#bb-splash.bbs-exit { pointer-events: none; }
+#bb-splash.bbs-fade { opacity: 0; }
+#bb-fx { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 2147483001; pointer-events: none; }
+#bbs-globe { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+#bbs-globe:active { cursor: grabbing; }
+
+@keyframes bbsRise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+@keyframes bbsChIn { from { opacity: 0; transform: translateY(.55em) rotateX(-45deg); filter: blur(8px); } to { opacity: 1; transform: none; filter: blur(0); } }
+@keyframes bbsFill { to { transform: scaleX(1); } }
+@keyframes bbsGrowY { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+@keyframes bbsPing { 0%, 100% { box-shadow: 0 0 0 0 rgba(253,190,2,.55); } 60% { box-shadow: 0 0 0 7px rgba(253,190,2,0); } }
+@keyframes bbsSheen { from { background-position: 90% 0; } to { background-position: 10% 0; } }
+
+#bb-splash .bbs-ui {
+  position: absolute; inset: 0; display: flex; flex-direction: column; pointer-events: none; user-select: none; -webkit-user-select: none;
+  padding-top: env(safe-area-inset-top, 0px); padding-bottom: max(72px, calc(env(safe-area-inset-bottom, 0px) + 64px));
+  padding-left: max(clamp(16px, 6vw, 88px), env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  transition: opacity calc(.35s * var(--k)) ease;
+}
+#bb-splash.bbs-exit .bbs-ui { opacity: 0; }
+#bb-splash .bbs-top { display: flex; justify-content: space-between; align-items: center; height: 64px; flex: none; }
+#bb-splash .bbs-topr { display: flex; align-items: center; gap: 10px; }
+
+/* Who is signed in: initials avatar + name chip (top right) and the greeting above the headline */
+#bb-splash .bbs-av { display: grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 50%;
+  background: linear-gradient(135deg, var(--sky), var(--azure)); color: #04122c; font: 700 11px var(--display); font-style: normal; }
+#bb-splash .bbs-uchip { display: flex; align-items: center; gap: 8px; padding: 4px 12px 4px 4px; border: 1px solid var(--line); border-radius: 999px;
+  background: rgba(10,21,52,.55); font: 500 12px var(--body); color: var(--fg); }
+#bb-splash .bbs-uchip[hidden], #bb-splash .bbs-greet-name[hidden] { display: none; }
+#bb-splash .bbs-greet { margin: 0; font: 500 clamp(15px, 1.4vw, 19px)/1.3 var(--body); color: var(--mut); }
+#bb-splash .bbs-greet b { color: var(--fg); font-weight: 600; }
+
+/* The big centered logo (#bbs-hero) is assembled from flying bytes on #bbs-bytes, then it travels to this
+   top-left slot. This copy stays hidden until the hero has landed on it. */
+#bb-splash .bbs-brand { width: clamp(150px, 15vw, 208px); opacity: 0; }
+#bb-splash .bbs-brand img { display: block; width: 100%; height: auto; }
+#bb-splash.bbs-landed .bbs-brand { opacity: 1; }
+#bbs-bytes { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#bbs-hero { position: absolute; left: 0; top: 0; width: var(--hw, 400px); aspect-ratio: 2104 / 597; opacity: 0; transform-origin: 0 0; pointer-events: none; z-index: 3; will-change: transform; }
+#bbs-hero img { display: block; width: 100%; height: 100%; }
+#bbs-hero .bbs-sheen { position: absolute; inset: 0; opacity: 0; -webkit-mask-size: 100% 100%; mask-size: 100% 100%; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center;
+  background: linear-gradient(105deg, transparent 43%, rgba(255,255,255,.9) 50%, transparent 57%) no-repeat; background-size: 300% 100%; background-position: 90% 0; }
+#bbs-hero.bbs-shine .bbs-sheen { opacity: 1; animation: bbsSheen calc(1s * var(--k)) ease-in-out both; }
+
+#bb-splash:not(.bbs-started) .bbs-skip { opacity: 0; }
+#bb-splash.bbs-started .bbs-skip { animation: bbsRise calc(.6s * var(--k)) ease calc(.6s * var(--k)) both; }
+#bb-splash .bbs-skip { pointer-events: auto; background: none; border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px; font: 500 12px var(--mono); color: var(--mut); cursor: pointer; }
+#bb-splash .bbs-skip:hover { color: var(--fg); border-color: rgba(143,211,255,.5); }
+
+#bb-splash .bbs-copy { display: flex; flex-direction: column; gap: 14px; max-width: min(480px, 44vw); margin-block: auto; }
+#bb-splash .bbs-eyebrow { display: flex; align-items: center; gap: 10px; margin: 0; font: 500 11px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--sky); }
+#bb-splash .bbs-eyebrow i { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); animation: bbsPing 2s infinite; }
+#bb-splash .bbs-ttl { margin: 0; padding: 0; border: 0; font: 700 clamp(40px, 5.4vw, 76px)/1.02 var(--display); letter-spacing: -.025em; text-wrap: balance; perspective: 600px; color: var(--fg); }
+#bb-splash .bbs-ln { display: block; }
+#bb-splash .bbs-ch { display: inline-block; transform-origin: 50% 100%; }
+#bb-splash .bbs-sp { display: inline-block; width: .27em; }
+#bb-splash:not(.bbs-go) .bbs-ttl .bbs-ch { opacity: 0; }
+#bb-splash.bbs-go .bbs-ttl .bbs-ch { animation: bbsChIn calc(.75s * var(--k)) cubic-bezier(.2,.8,.2,1) calc((var(--b) + var(--i) * .035) * 1s * var(--k)) both; }
+#bb-splash .bbs-l2 .bbs-ch { color: color-mix(in srgb, var(--sky), var(--azure) calc(var(--i) * 12%)); }
+#bb-splash .bbs-sub { margin: 0; color: var(--mut); font-size: clamp(14px, 1.25vw, 17px); line-height: 1.55; max-width: 38ch; }
+#bb-splash .bbs-legend { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 0; padding: 0; list-style: none; font: 500 11px var(--mono); letter-spacing: .1em; color: var(--fg); }
+#bb-splash .bbs-legend li { display: flex; align-items: center; gap: 7px; margin: 0; padding: 0; }
+#bb-splash .bbs-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+#bb-splash .bbs-stats { display: grid; grid-template-columns: repeat(4, max-content); gap: clamp(14px, 2.4vw, 34px); margin-top: 4px; }
+#bb-splash .bbs-st .bbs-v { display: block; font: 500 clamp(20px, 2.4vw, 32px)/1.1 var(--mono); font-variant-numeric: tabular-nums; color: var(--fg); }
+#bb-splash .bbs-st .bbs-l { display: block; margin-top: 4px; font: 500 10px var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--mut); }
+
+/* Enter button + loader: a blue wash fills the button while the four logo bars charge up, shortest to tallest.
+   When the loader finishes (and the app is ready) the animation continues by itself. */
+#bb-splash .bbs-cta { pointer-events: auto; position: relative; overflow: hidden; align-self: flex-start; margin-top: 4px; display: inline-flex; align-items: center; gap: 10px;
+  padding: 14px 24px; border-radius: 999px; border: 1px solid rgba(143,211,255,.45); background: rgba(62,134,255,.16); font: 600 14px var(--body); letter-spacing: .01em; cursor: pointer; }
+#bb-splash .bbs-cta:hover { background: rgba(62,134,255,.3); }
+#bb-splash .bbs-cta .bbs-arr { transition: transform .2s; }
+#bb-splash .bbs-cta:hover .bbs-arr { transform: translateX(4px); }
+#bb-splash .bbs-prog { position: absolute; inset: 0; z-index: 0; background: linear-gradient(90deg, rgba(26,63,160,0), rgba(62,134,255,.38) 70%, rgba(143,211,255,.5));
+  border-right: 2px solid var(--sky); transform-origin: left; transform: scaleX(0); }
+#bb-splash .bbs-cta > span { position: relative; z-index: 1; }
+#bb-splash .bbs-ldr { display: flex; align-items: flex-end; gap: 3px; height: 22px; }
+#bb-splash .bbs-ldr i { position: relative; display: block; width: 5px; border-radius: 2px; background: rgba(143,211,255,.22); overflow: hidden; }
+#bb-splash .bbs-ldr i:nth-child(1) { height: 9px; } #bb-splash .bbs-ldr i:nth-child(2) { height: 13px; }
+#bb-splash .bbs-ldr i:nth-child(3) { height: 17px; } #bb-splash .bbs-ldr i:nth-child(4) { height: 22px; }
+#bb-splash .bbs-ldr i::after { content: ""; position: absolute; inset: 0; border-radius: 2px; background: linear-gradient(0deg, var(--deep), var(--azure) 50%, var(--sky));
+  box-shadow: 0 0 8px rgba(62,134,255,.9); transform-origin: bottom; transform: scaleY(0); }
+#bb-splash.bbs-go .bbs-prog { animation: bbsFill calc(3.2s * var(--k)) linear calc(3.3s * var(--k)) both; }
+#bb-splash.bbs-go .bbs-ldr i::after { animation: bbsGrowY calc(.8s * var(--k)) linear calc((3.3 + var(--i) * .8) * 1s * var(--k)) both; }
+#bb-splash .bbs-cta:hover .bbs-prog, #bb-splash .bbs-cta:focus-visible .bbs-prog,
+#bb-splash .bbs-cta:hover .bbs-ldr i::after, #bb-splash .bbs-cta:focus-visible .bbs-ldr i::after { animation-play-state: paused; }
+
+#bb-splash:not(.bbs-go) .bbs-rv { opacity: 0; }
+#bb-splash.bbs-go .bbs-rv { animation: bbsRise calc(.85s * var(--k)) cubic-bezier(.2,.8,.2,1) calc(var(--d) * 1s * var(--k)) both; }
+
+@media (max-width: 980px) {
+  #bb-splash .bbs-copy { max-width: 100%; margin-block: 0; margin-top: auto; gap: 12px; }
+  #bb-splash .bbs-ttl { font-size: clamp(34px, 9.5vw, 52px); }
+}
+@media (max-width: 520px) {
+  #bb-splash .bbs-uchip .bbs-un { display: none; }
+  #bb-splash .bbs-uchip { padding: 4px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #bb-splash *, #bb-splash *::before, #bb-splash *::after { animation-duration: .01ms !important; animation-delay: 0s !important; transition-duration: .01ms !important; transition-delay: 0s !important; }
+  html.bb-rise :is(.kpi, .card) { animation: none; }
+}
+
+/* Signed-in name in the app header (added next to "Master workbook" etc.) */
+.pill.bb-user { gap: 8px; cursor: default; }
+.pill.bb-user .bb-av { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: linear-gradient(135deg, #8fd3ff, #3e86ff); color: #04122c; font: 700 10px/1 'Sora', system-ui, sans-serif; }
+@media (max-width: 700px) { .pill.bb-user .bb-un { display: none; } }
 )---"
 
 BBSPLASH_JS <- r"---(
-// ByteBridge launch animation, built from the real logo file.
-// The logo is cut into its own pieces (each bar of the icon, each letter of the wordmark) and the pieces
-// animate in: bars charge up from the bottom and release bits, letters rise into place, light sweeps across,
-// the bars give one wave, then the page fades in. Click or press any key to skip.
+// ByteBridge launch animation.
+//   1. Scattered bytes fly in and snap together into the real ByteBridge logo, which glides to the corner.
+//   2. A dotted globe spins in, 13 hub markets light up in the logo's region colors and link up,
+//      the headline numbers (from the real data) count in, and the greeting names the signed-in person.
+//   3. The Enter button charges up as four blue logo bars. When it is full and the app is ready, the globe
+//      flies to N. Virginia, bursts into bytes, and the bytes build the real dashboard.
+// Skip intro (or Esc) jumps straight to the dashboard. The server feeds the name and the numbers through
+// the "bbWelcome" and "bbStats" messages (see main_server). Everything is canvas + CSS, no libraries.
 (function() {
   'use strict';
   if (window.BB_SKIP) return;
   var root = document.documentElement;
-  var reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-  var el, finished = false, showOn = false, helloText = null, helloAt = null, t0 = 0, endAt = 0;
+  var RM = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   var gated = !!window.BB_GATED;
+  var speed = 1;                                     // playback speed (1 = normal); every timer below is divided by it
 
-  // Greeting: the server sends the first name once sign-in has been verified
-  function revealHello() {
-    if (!el || !helloText || !showOn || helloAt !== null) return;
-    var h = el.querySelector('.bbs-hello'); if (!h) return;
-    h.textContent = helloText; h.classList.add('bbs-hello-on'); helloAt = performance.now();
+  // ---- what the server tells us ----
+  var DATA = { name: '', full: '', gotName: false, stats: null };   // name = first name (greeting), full = display name (initials)
+  function fmt(n) { return Number(n).toLocaleString('en-US'); }
+
+  // ---- DOM handles (filled in by build) ----
+  var splash, cv, ctx, bcv, bctx, fxc, fxx, hero, brandImg, copy, logoSrc = '';
+  var D2R = Math.PI / 180, TAU = Math.PI * 2;
+  function clamp(x, a, b) { a = (a === undefined) ? 0 : a; b = (b === undefined) ? 1 : b; return Math.min(b, Math.max(a, x)); }
+  function eo(x) { return 1 - Math.pow(1 - clamp(x), 3); }
+  function easeIO(x) { return x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; }
+  function qs(s, el) { return (el || document).querySelector(s); }
+
+  // ---- greeting, avatar initials ----
+  function applyUser() {
+    if (!splash) return;
+    var name = (DATA.name || '').trim();
+    var h = new Date().getHours(), hello = h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+    var g = qs('.bbs-greet', splash); g.textContent = hello;
+    var chip = qs('.bbs-uchip', splash);
+    if (name) {
+      var b = document.createElement('b'); b.textContent = name; g.appendChild(document.createTextNode(', ')); g.appendChild(b);
+      var ini = (DATA.full || name).split(/\s+/).slice(0, 2).map(function(w) { return w.charAt(0); }).join('').toUpperCase() || '?';
+      qs('.bbs-av', splash).textContent = ini; qs('.bbs-un', splash).textContent = name; chip.hidden = false;
+    } else chip.hidden = true;
   }
-  function listen() {
+
+  // ---- stat counters: count to the real number once the server has sent it ----
+  var runId = 0, timers = [];
+  function later(fn, ms) { timers.push(setTimeout(fn, ms)); }
+  function clearTimers() { timers.forEach(clearTimeout); timers = []; }
+  function count(el, key, delay, dur) {
+    var id = runId; el.textContent = '0';
+    later(function() {
+      if (id !== runId) return;
+      var s = performance.now();
+      (function step(n) {
+        if (id !== runId || !el.isConnected) return;
+        if (!DATA.stats) { s = n; requestAnimationFrame(step); return; }   // numbers not here yet: wait, still at 0
+        var to = Number(DATA.stats[key]) || 0, p = RM || dur <= 0 ? 1 : clamp((n - s) / dur);
+        el.textContent = fmt(Math.round(to * (1 - Math.pow(1 - p, 4))));
+        if (p < 1) requestAnimationFrame(step);
+      })(s);
+    }, delay);
+  }
+
+  // ---- is the app behind the splash ready to be shown? ----
+  var busy = false;
+  function coverGone() { var c = document.getElementById('entra_cover'); return !gated || !c || c.classList.contains('entra-hidden'); }
+  function appReady() { return coverGone() && DATA.gotName && !busy; }
+
+  // ---- Shiny hooks (Shiny loads after this script, so wait for it) ----
+  (function listen() {
     var n = 0, iv = setInterval(function() {
-      if (window.Shiny && Shiny.addCustomMessageHandler) {
+      if (window.Shiny && Shiny.addCustomMessageHandler && window.jQuery) {
         clearInterval(iv);
-        Shiny.addCustomMessageHandler('bbWelcome', function(m) {
-          helloText = (m && m.name) ? 'Welcome, ' + m.name : 'Welcome'; revealHello();
-        });
-      } else if (++n > 100) clearInterval(iv);
+        Shiny.addCustomMessageHandler('bbWelcome', function(m) { DATA.name = (m && m.name) ? String(m.name) : ''; DATA.full = (m && m.full) ? String(m.full) : DATA.name; DATA.gotName = true; applyUser(); });
+        Shiny.addCustomMessageHandler('bbStats', function(m) { if (m) DATA.stats = m; });
+        jQuery(document).on('shiny:busy', function() { busy = true; }).on('shiny:idle', function() { busy = false; });
+      } else if (++n > 200) clearInterval(iv);
     }, 50);
+  })();
+
+  // ---- the splash markup ----
+  var MARKUP =
+    '<canvas id="bbs-globe" aria-hidden="true"></canvas>' +
+    '<canvas id="bbs-bytes" aria-hidden="true"></canvas>' +
+    '<div id="bbs-hero" aria-hidden="true"><img alt=""><span class="bbs-sheen"></span></div>' +
+    '<div class="bbs-ui">' +
+      '<div class="bbs-top">' +
+        '<div class="bbs-brand"><img id="bbs-brandimg" alt="ByteBridge"></div>' +
+        '<div class="bbs-topr">' +
+          '<span class="bbs-uchip bbs-rv" style="--d:.9" hidden><i class="bbs-av" aria-hidden="true"></i><span class="bbs-un"></span></span>' +
+          '<button id="bbs-skip" class="bbs-skip" type="button">Skip intro</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="bbs-copy" id="bbs-copy">' +
+        '<p class="bbs-greet bbs-rv" style="--d:.2"></p>' +
+        '<p class="bbs-eyebrow bbs-rv" style="--d:.35"><i></i>Current and upcoming capacity</p>' +
+        '<h1 class="bbs-ttl" aria-label="Data Center Capacity">' +
+          '<span class="bbs-ln bbs-l1" data-t="Data Center" data-b=".5" aria-hidden="true"></span>' +
+          '<span class="bbs-ln bbs-l2" data-t="Capacity" data-b=".85" aria-hidden="true"></span>' +
+        '</h1>' +
+        '<p class="bbs-sub bbs-rv" style="--d:1.45">Every site, operator and quarter in one place, across four regions.</p>' +
+        '<ul class="bbs-legend bbs-rv" style="--d:1.6" aria-label="Regions">' +
+          '<li><i class="bbs-dot" style="background:var(--c-amer)"></i>AMER</li>' +
+          '<li><i class="bbs-dot" style="background:var(--c-latam)"></i>LATAM</li>' +
+          '<li><i class="bbs-dot" style="background:var(--c-emea)"></i>EMEA</li>' +
+          '<li><i class="bbs-dot" style="background:var(--c-apac)"></i>APAC</li>' +
+        '</ul>' +
+        '<div class="bbs-stats">' +
+          '<div class="bbs-st bbs-rv" style="--d:1.8"><span class="bbs-v" data-count="sites">0</span><span class="bbs-l">Sites</span></div>' +
+          '<div class="bbs-st bbs-rv" style="--d:1.92"><span class="bbs-v" data-count="operators">0</span><span class="bbs-l">Operators</span></div>' +
+          '<div class="bbs-st bbs-rv" style="--d:2.04"><span class="bbs-v" data-count="markets">0</span><span class="bbs-l">Markets</span></div>' +
+          '<div class="bbs-st bbs-rv" style="--d:2.16"><span class="bbs-v" data-count="mw">0</span><span class="bbs-l">MW upcoming</span></div>' +
+        '</div>' +
+        '<button id="bbs-enter" class="bbs-cta bbs-rv" style="--d:3" type="button"><i class="bbs-prog"></i>' +
+          '<span class="bbs-ldr" aria-hidden="true"><i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i><i style="--i:3"></i></span>' +
+          '<span>Enter dashboard</span><span class="bbs-arr" aria-hidden="true">&rarr;</span></button>' +
+      '</div>' +
+    '</div>';
+
+  // ---- rough continent outlines -> dotted land (lon, lat) ----
+  var LAND = [
+    [[-168,66],[-140,70],[-120,72],[-95,72],[-80,68],[-62,60],[-56,52],[-66,45],[-70,42],[-76,35],[-81,30],[-80,25],[-84,29],[-90,29],[-97,26],[-97,21],[-92,18],[-88,21],[-87,15],[-83,9],[-78,8],[-84,9],[-92,14],[-105,20],[-110,24],[-115,30],[-117,33],[-124,40],[-124,48],[-130,54],[-140,60],[-152,59],[-165,55],[-165,62]],
+    [[-55,60],[-45,60],[-20,70],[-20,82],[-60,82],[-72,78],[-55,70]],
+    [[-78,8],[-72,12],[-62,10],[-52,5],[-50,0],[-35,-5],[-38,-14],[-41,-22],[-48,-26],[-54,-34],[-58,-39],[-65,-42],[-68,-52],[-72,-54],[-74,-45],[-72,-30],[-71,-18],[-77,-12],[-81,-5],[-80,0],[-77,4]],
+    [[-10,36],[-9,43],[-2,44],[-4,48],[2,51],[8,54],[10,58],[5,62],[12,66],[20,70],[30,70],[40,66],[40,56],[38,47],[28,41],[24,38],[20,40],[14,38],[12,44],[8,44],[3,42],[-6,36]],
+    [[-5,50],[1,51],[2,53],[-3,58],[-6,57],[-5,54]],
+    [[-17,21],[-10,30],[-6,36],[10,37],[20,32],[32,31],[34,28],[43,12],[51,12],[40,-3],[40,-15],[35,-25],[27,-34],[18,-34],[12,-17],[9,-1],[8,4],[-8,4],[-15,11],[-17,15]],
+    [[40,66],[60,70],[80,73],[110,77],[140,72],[170,70],[180,65],[160,58],[142,54],[135,43],[130,35],[122,30],[121,24],[110,20],[106,10],[100,13],[103,1],[98,8],[94,17],[88,22],[80,15],[77,8],[72,20],[68,24],[58,25],[56,26],[50,30],[48,29],[52,24],[56,24],[60,22],[52,16],[43,13],[39,22],[35,30],[36,36],[28,41],[40,56]],
+    [[130,32],[135,35],[140,41],[142,45],[144,43],[141,36],[135,33]],
+    [[114,-22],[122,-18],[130,-12],[137,-12],[142,-11],[146,-19],[153,-26],[150,-37],[141,-38],[135,-34],[124,-34],[115,-34]],
+    [[-80,63],[-65,62],[-62,66],[-70,71],[-80,73],[-90,70],[-85,66]],
+    [[-85,22],[-80,23],[-74,20],[-78,20]],
+    [[-24,65],[-18,66],[-14,65],[-18,63.5],[-22,63.8]],
+    [[-10,52],[-6,52],[-6,55],[-9,54.5]],
+    [[44,-25],[47,-25],[50,-15],[49,-12],[44,-17]],
+    [[95,5],[98,4],[104,-2],[106,-6],[101,-3],[97,1]],
+    [[109,2],[112,4],[117,7],[119,5],[117,-1],[116,-4],[111,-3],[109,-1]],
+    [[105,-6],[114,-7],[114,-8.5],[106,-7.5]],
+    [[120,18],[122,18],[124,12],[126,7],[124,7],[120,14]],
+    [[173,-35],[178,-38],[175,-41],[173,-39]],
+    [[172,-41],[174,-42],[170,-46],[167,-46],[168,-44]]
+  ];
+  function inPoly(lon, lat, poly) {
+    var c = false;
+    for (var i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      var xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
+      if ((yi > lat) !== (yj > lat) && lon < (xj - xi) * (lat - yi) / (yj - yi) + xi) c = !c;
+    }
+    return c;
   }
-  listen();
-  // Leave once the animation has played, the sign-in cover is gone and the greeting has been read
-  function scheduleFinish(minMs) {
-    (function check() {
-      if (finished) return;
-      var now = performance.now(), t = now - t0, c = document.getElementById('entra_cover');
-      var coverGone = !gated || !c || c.classList.contains('entra-hidden');
-      var greeted = helloAt !== null ? now - helloAt >= 1500 : t > minMs + (gated ? 2500 : 0);
-      if (t >= minMs && ((coverGone && greeted) || t > minMs + 5000)) finish(false); else setTimeout(check, 100);
+  function ll2v(lat, lon) { var p = lat * D2R, l = lon * D2R; return [Math.cos(p) * Math.sin(l), Math.sin(p), Math.cos(p) * Math.cos(l)]; }
+
+  // Land dots, hubs, arcs: built the first time the splash is built
+  var lx = [], ly = [], lz = [], llat = [], lr = [], NL = 0, LUT = [], HUBS = [], ARCS = [], SITES = [];
+  var RCOL = { AMER: '#2878fd', LATAM: '#fd4135', EMEA: '#11ad47', APAC: '#fdbe02' };
+  var FOCUS = { name: 'N. Virginia', lat: 39.0, lon: -77.5, i: 3 };   // the camera flies here when you press Enter
+  function buildWorld() {
+    for (var lat = -58; lat <= 80; lat += 2.1) {
+      var dl = 2.1 / Math.max(Math.cos(lat * D2R), .25);
+      for (var lon = -180; lon < 180; lon += dl) {
+        if (LAND.some(function(p) { return inPoly(lon, lat, p); })) {
+          var v = ll2v(lat, lon); lx.push(v[0]); ly.push(v[1]); lz.push(v[2]); llat.push(lat); lr.push(Math.random());
+        }
+      }
+    }
+    NL = lx.length;
+    // brightness ramp: navy at the rim -> pale blue at the centre
+    LUT = Array.apply(null, Array(16)).map(function(_, i) {
+      var f = i / 15, a = [42, 86, 200], b = [207, 234, 255];
+      return 'rgb(' + a.map(function(x, k) { return Math.round(x + (b[k] - x) * f); }).join(',') + ')';
+    });
+    var REGION = { 'Portland': 'AMER', 'Phoenix': 'AMER', 'Dallas': 'AMER', 'N. Virginia': 'AMER', 'Toronto': 'AMER', 'Quer\u00e9taro': 'LATAM', 'S\u00e3o Paulo': 'LATAM',
+      'London': 'EMEA', 'Frankfurt': 'EMEA', 'Mumbai': 'APAC', 'Singapore': 'APAC', 'Tokyo': 'APAC', 'Sydney': 'APAC' };
+    // name, lat, lon, label dx, label dy (dx 0 = no label)
+    HUBS = [
+      ['Portland',45.5,-122.7,-1,-1],['Phoenix',33.4,-112.0,-1,1],['Dallas',32.8,-96.8,1,1],['N. Virginia',39.0,-77.5,1,-1],
+      ['Toronto',43.7,-79.4,0,0],['Quer\u00e9taro',20.6,-100.4,-1,1],['S\u00e3o Paulo',-23.5,-46.6,1,1],['London',51.5,-0.1,-1,-1],
+      ['Frankfurt',50.1,8.7,1,1],['Mumbai',19.1,72.9,1,1],['Singapore',1.35,103.8,1,1],['Tokyo',35.7,139.7,1,-1],['Sydney',-33.9,151.2,1,1]
+    ].map(function(h) { return { name: h[0], v: ll2v(h[1], h[2]), dx: h[3], dy: h[4], r: REGION[h[0]] }; });
+    var LINKS = [[1,2],[2,3],[0,1],[3,4],[3,7],[7,8],[8,9],[9,10],[10,11],[11,12],[10,12],[2,5],[5,6],[3,6],[0,11],[4,7]];
+    ARCS = LINKS.map(function(l) {
+      var A = HUBS[l[0]].v, B = HUBS[l[1]].v, N = 48;
+      var om = Math.acos(clamp(A[0] * B[0] + A[1] * B[1] + A[2] * B[2], -1, 1)), so = Math.sin(om), pts = [];
+      for (var k = 0; k <= N; k++) {
+        var t = k / N, s1 = Math.sin((1 - t) * om) / so, s2 = Math.sin(t * om) / so, r = 1 + (0.04 + 0.28 * om / Math.PI) * Math.sin(Math.PI * t);
+        pts.push([(A[0] * s1 + B[0] * s2) * r, (A[1] * s1 + B[1] * s2) * r, (A[2] * s1 + B[2] * s2) * r]);
+      }
+      pts.col = RCOL[HUBS[l[0]].r];
+      return pts;
+    });
+    // decorative dots around the focus market (not real sites: the globe is an illustration)
+    SITES = Array.apply(null, Array(18)).map(function(_, i) {
+      var a = Math.sin(i * 91.7) * 1e4, b = Math.sin(i * 47.3 + 5) * 1e4;
+      return ll2v(FOCUS.lat + ((a - Math.floor(a)) - .5) * 2.2, FOCUS.lon + ((b - Math.floor(b)) - .5) * 3.2);
+    });
+  }
+
+  // ---- layout and state ----
+  var W = 0, H = 0, dpr = 1, cx = 0, cy = 0, baseR = 200;
+  var t0 = 0, raf = 0, exitAt = 0, state = 'idle', tI0 = 0, mainStarted = false, introActive = false;
+  var FX = [], fxOn = false, fxStarted = false, camFrom = null, exitQuick = false;
+  var TB = 1.1;                                      // seconds after Enter when the globe bursts into bytes
+  var dragLon = 0, dragLat = 0, dragging = false, lastX = 0, lastY = 0;
+  var finished = false;
+
+  function layout() {
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    W = splash.clientWidth; H = splash.clientHeight;
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    bcv.width = cv.width; bcv.height = cv.height; fxc.width = cv.width; fxc.height = cv.height;
+    layoutIntro();
+    if (W >= 980) { cx = W * .69; cy = H * .52; baseR = Math.min(H * .40, W * .24); }
+    else {
+      var top = 64, bottom = copy.offsetTop - 6, avail = Math.max(120, bottom - top);
+      baseR = Math.min(W * .44, avail / 2 * .98); cx = W / 2; cy = top + avail / 2;
+    }
+  }
+
+  // ---- globe renderer ----
+  function drawGlobe(now) {
+    var t = (now - t0) / 1000 * speed;
+    var te = state === 'exit' ? (now - exitAt) / 1000 * speed : 0;           // seconds since Enter
+    var fly = exitQuick ? 0 : eo(te / 1.1);                                  // 0 -> 1: the camera glides to the focus market
+    var burst = !exitQuick && state === 'exit' && te >= TB;                  // the globe turns into bytes
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+    var lonA = (RM ? -100 : -150 + 50 * (1 - Math.exp(-t)) + 7 * t) + dragLon, latA = 18 + dragLat;
+    if (state === 'exit') {
+      if (!camFrom) camFrom = { lon: lonA, lat: latA };
+      var lonT = FOCUS.lon + 360 * Math.round((camFrom.lon - FOCUS.lon) / 360);
+      lonA = camFrom.lon + (lonT - camFrom.lon) * fly; latA = camFrom.lat + (FOCUS.lat - 3 - camFrom.lat) * fly;
+    }
+    var th = lonA * D2R, ph = latA * D2R;
+    var ct = Math.cos(th), st = Math.sin(th), cp = Math.cos(ph), sp = Math.sin(ph);
+    var sc = (0.86 + 0.14 * eo(t / 1.4)) * (1 + 1.6 * fly);
+    var R = baseR * sc * dpr, X = (cx + (W / 2 - cx) * fly) * dpr, Y = (cy + (H / 2 - cy) * fly) * dpr;
+    var alpha = eo(t / 0.9) * (1 - clamp(exitQuick ? te / .5 : (te - TB) / .3));
+    ctx.globalAlpha = alpha;
+    if (burst && !fxStarted) startBurst(ct, st, cp, sp, X, Y, R);
+
+    var g = ctx.createRadialGradient(X, Y, R * .9, X, Y, R * 1.75);
+    g.addColorStop(0, 'rgba(62,134,255,.30)'); g.addColorStop(1, 'rgba(62,134,255,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, cv.width, cv.height);
+
+    var rx = R * 1.38, ry = R * .36, rot = -0.32, ang = (t * 0.55) % TAU;
+    var satFront = Math.sin(ang) > 0;
+    function sat() {
+      var ex = rx * Math.cos(ang), ey = ry * Math.sin(ang);
+      ctx.fillStyle = '#cfeaff'; ctx.shadowColor = '#8fd3ff'; ctx.shadowBlur = 10 * dpr;
+      ctx.beginPath(); ctx.arc(X + ex * Math.cos(rot) - ey * Math.sin(rot), Y + ex * Math.sin(rot) + ey * Math.cos(rot), 2.4 * dpr, 0, TAU); ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+    ctx.lineWidth = dpr; ctx.strokeStyle = 'rgba(143,211,255,.22)';
+    ctx.beginPath(); ctx.ellipse(X, Y, rx, ry, rot, Math.PI, TAU); ctx.stroke();
+    if (!satFront) sat();
+
+    ctx.beginPath(); ctx.arc(X, Y, R, 0, TAU);
+    g = ctx.createRadialGradient(X - R * .3, Y - R * .35, R * .1, X, Y, R);
+    g.addColorStop(0, '#12306b'); g.addColorStop(.7, '#08153a'); g.addColorStop(1, '#040c24');
+    ctx.fillStyle = g; ctx.fill();
+    ctx.lineWidth = 1.2 * dpr; ctx.strokeStyle = 'rgba(143,211,255,.45)'; ctx.stroke();
+
+    // land dots: random reveal plus a latitude scan line
+    var P = eo((t - .3) / 1.6), sweep = 80 - clamp((t - .4) / 1.8) * 150;
+    var dotK = Math.max(.7, Math.min(1.4, baseR / 300)) * sc * dpr;
+    for (var i = 0; i < NL && !burst; i++) {
+      var a0 = (P - lr[i] * .8) * 5; if (a0 <= 0) continue;
+      var x1 = lx[i] * ct - lz[i] * st, z1 = lx[i] * st + lz[i] * ct;
+      var y2 = ly[i] * cp - z1 * sp, z2 = ly[i] * sp + z1 * cp;
+      if (z2 <= .02) continue;
+      var d = (llat[i] - sweep) / 7, boost = Math.exp(-d * d);
+      var br = Math.min(1, .2 + .8 * Math.pow(z2, .7) + boost * .7);
+      ctx.globalAlpha = alpha * Math.min(1, a0) * br;
+      ctx.fillStyle = boost > .25 ? '#e6f6ff' : LUT[Math.floor(z2 * 15)];
+      ctx.beginPath(); ctx.arc(X + R * x1, Y - R * y2, (.7 + .9 * z2 + boost * .8) * dotK, 0, TAU); ctx.fill();
+    }
+
+    // arcs: grow in, then carry packets of light
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ARCS.forEach(function(A, j) {
+      var p = clamp((t - 1.0 - j * .11) / 1.1); if (p <= 0) return;
+      var N = A.length - 1, upto = Math.floor(p * N);
+      function sp2(k) {
+        var q = A[k], x1 = q[0] * ct - q[2] * st, z1 = q[0] * st + q[2] * ct, y2 = q[1] * cp - z1 * sp, z2 = q[1] * sp + z1 * cp;
+        return [X + R * x1, Y - R * y2, z2 > 0 || x1 * x1 + y2 * y2 > 1];
+      }
+      [[3.2, .12], [1.1, .6]].forEach(function(s) {
+        ctx.beginPath(); var pen = false;
+        for (var k = 0; k <= upto; k++) {
+          var q = sp2(k);
+          if (q[2]) { if (!pen) { ctx.moveTo(q[0], q[1]); pen = true; } else ctx.lineTo(q[0], q[1]); } else pen = false;
+        }
+        ctx.lineWidth = s[0] * dpr; ctx.globalAlpha = alpha * s[1]; ctx.strokeStyle = 'rgb(143,211,255)'; ctx.stroke();
+      });
+      function glow(k, r, a) {
+        var q = sp2(Math.min(N, Math.max(0, k))); if (!q[2]) return;
+        ctx.globalAlpha = alpha * a; ctx.fillStyle = '#fff'; ctx.shadowColor = A.col; ctx.shadowBlur = 14 * dpr;
+        ctx.beginPath(); ctx.arc(q[0], q[1], r * dpr, 0, TAU); ctx.fill(); ctx.shadowBlur = 0;
+      }
+      if (p < 1) glow(upto, 2.4, 1);
+      else { var u = ((t * .22 + j * .173) % 1) * N; glow(Math.floor(u), 2.2, 1); glow(Math.floor(u) - 2, 1.5, .5); glow(Math.floor(u) - 4, 1, .25); }
+    });
+
+    // hubs
+    var labels = [], focusLabel = null;
+    HUBS.forEach(function(h, i) {
+      var hubA = clamp((t - .9 - i * .08) / .5); if (hubA <= 0) return;
+      var vx = h.v[0], vy = h.v[1], vz = h.v[2], x1 = vx * ct - vz * st, z1 = vx * st + vz * ct, y2 = vy * cp - z1 * sp, z2 = vy * sp + z1 * cp;
+      if (z2 <= .03) return;
+      var sx = X + R * x1, sy = Y - R * y2, base = dotK / dpr;
+      for (var m = 0; m < 2; m++) {
+        var ph2 = (t * .8 + i * .37 + m * .5) % 1;
+        ctx.globalAlpha = alpha * hubA * (1 - ph2) * .7 * z2; ctx.strokeStyle = RCOL[h.r]; ctx.lineWidth = 1.2 * dpr;
+        ctx.beginPath(); ctx.arc(sx, sy, (4 + 20 * ph2) * base * dpr, 0, TAU); ctx.stroke();
+      }
+      ctx.globalAlpha = alpha * hubA; ctx.fillStyle = RCOL[h.r]; ctx.shadowColor = RCOL[h.r]; ctx.shadowBlur = 18 * dpr;
+      ctx.beginPath(); ctx.arc(sx, sy, 3.6 * base * dpr, 0, TAU); ctx.fill(); ctx.shadowBlur = 0;
+      ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(sx, sy, 1.4 * base * dpr, 0, TAU); ctx.fill();
+      if (i === FOCUS.i && fly > .25) {                // flying in: sites light up around the market
+        SITES.forEach(function(v, k) {
+          var x1s = v[0] * ct - v[2] * st, z1s = v[0] * st + v[2] * ct, y2s = v[1] * cp - z1s * sp, z2s = v[1] * sp + z1s * cp;
+          if (z2s <= .03) return;
+          ctx.globalAlpha = alpha * clamp((fly - .3 - k * .015) * 4); ctx.fillStyle = '#fff'; ctx.shadowColor = RCOL.AMER; ctx.shadowBlur = 10 * dpr;
+          ctx.beginPath(); ctx.arc(X + R * x1s, Y - R * y2s, 1.7 * base * dpr, 0, TAU); ctx.fill(); ctx.shadowBlur = 0;
+        });
+        var rr = (te * .8) % 1;
+        ctx.globalAlpha = alpha * clamp((fly - .3) * 3) * (1 - rr); ctx.strokeStyle = RCOL.AMER; ctx.lineWidth = 1.5 * dpr;
+        ctx.beginPath(); ctx.arc(sx, sy, (10 + 70 * rr) * base * dpr, 0, TAU); ctx.stroke();
+        focusLabel = [sx, sy, alpha * clamp((fly - .55) * 3)];
+      }
+      if (h.dx && z2 > .4 && t > 2) labels.push([h, sx, sy, alpha * hubA * clamp((z2 - .4) / .25) * clamp((t - 2) / .6) * (1 - clamp(fly * (i === FOCUS.i ? 5 : 1)))]);
+    });
+    ctx.font = '500 ' + (11 * dpr) + 'px ui-monospace, "SF Mono", Menlo, monospace'; ctx.textBaseline = 'middle';
+    labels.forEach(function(l) {
+      var h = l[0], sx = l[1], sy = l[2];
+      ctx.globalAlpha = l[3]; ctx.textAlign = h.dx > 0 ? 'left' : 'right';
+      var tx = sx + h.dx * 10 * dpr, ty = sy + h.dy * 9 * dpr;
+      ctx.fillStyle = 'rgba(4,9,20,.85)'; ctx.fillText(h.name, tx + dpr * .7, ty + dpr * .7);
+      ctx.fillStyle = '#e8f0ff'; ctx.fillText(h.name, tx, ty);
+    });
+    if (focusLabel) {                                  // the market's name, large, on a leader line
+      var fx0 = focusLabel[0], fy0 = focusLabel[1];
+      ctx.globalAlpha = focusLabel[2]; ctx.strokeStyle = 'rgba(232,240,255,.7)'; ctx.lineWidth = dpr;
+      ctx.beginPath(); ctx.moveTo(fx0, fy0 - 10 * dpr); ctx.lineTo(fx0, fy0 - 44 * dpr); ctx.stroke();
+      ctx.font = '600 ' + (17 * dpr) + 'px Sora, system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+      ctx.fillStyle = 'rgba(4,9,20,.85)'; ctx.fillText(FOCUS.name, fx0 + dpr, fy0 - 48 * dpr + dpr);
+      ctx.fillStyle = '#e8f0ff'; ctx.fillText(FOCUS.name, fx0, fy0 - 48 * dpr);
+      ctx.textBaseline = 'middle';
+    }
+
+    ctx.globalAlpha = alpha; ctx.lineWidth = dpr; ctx.strokeStyle = 'rgba(143,211,255,.3)';
+    ctx.beginPath(); ctx.ellipse(X, Y, rx, ry, rot, 0, Math.PI); ctx.stroke();
+    if (satFront) sat();
+    ctx.globalAlpha = 1;
+  }
+
+  // ---- byte intro: the logo is sampled into small squares that fly in from across the screen and snap together ----
+  var BSTEP = 5;                                     // logo pixels per byte
+  var BYTES = [], DECOY = [], logoRect = { x: 0, y: 0, w: 400, h: 113 }, logoReady = false, waiting = null, logoImg = null;
+  var BRAND = ['#fd4135', '#fdbe02', '#11ad47', '#2878fd'];
+
+  function buildBytes() {
+    var iw = logoImg.naturalWidth, ih = logoImg.naturalHeight;
+    var oc = document.createElement('canvas'); oc.width = iw; oc.height = ih;
+    var c = oc.getContext('2d', { willReadFrequently: true }); c.drawImage(logoImg, 0, 0);
+    var d; try { d = c.getImageData(0, 0, iw, ih).data; } catch (e) { return; }
+    BYTES = [];
+    for (var y = 0; y + BSTEP <= ih; y += BSTEP) for (var x = 0; x + BSTEP <= iw; x += BSTEP) {
+      var r = 0, g = 0, b = 0, a = 0;
+      for (var yy = 0; yy < BSTEP; yy++) for (var xx = 0; xx < BSTEP; xx++) {
+        var i = ((y + yy) * iw + x + xx) * 4, al = d[i + 3];
+        a += al; r += d[i] * al; g += d[i + 1] * al; b += d[i + 2] * al;
+      }
+      if (a < BSTEP * BSTEP * 255 * .45) continue;
+      var nx = (x + BSTEP / 2) / iw;
+      BYTES.push({ nx: nx, ny: (y + BSTEP / 2) / ih, col: 'rgb(' + Math.round(r / a) + ',' + Math.round(g / a) + ',' + Math.round(b / a) + ')',
+        rx: Math.random(), ry: Math.random(), dl: .25 + nx * .95 + Math.random() * .3, cu: (Math.random() - .5) * 140, sx: 0, sy: 0 });
+    }
+    DECOY = Array.apply(null, Array(360)).map(function() { return { rx: Math.random(), ry: Math.random(), col: BRAND[(Math.random() * 4) | 0], ph: Math.random() * 6.28 }; });
+  }
+
+  function layoutIntro() {
+    var ratio = logoImg && logoImg.naturalWidth ? logoImg.naturalHeight / logoImg.naturalWidth : 597 / 2104;
+    var wd = W >= 820 ? Math.min(W * .5, 640) : Math.min(W * .74, 520), ht = wd * ratio;
+    logoRect = { x: (W - wd) / 2, y: (H - ht) / 2, w: wd, h: ht };
+    hero.style.setProperty('--hw', wd + 'px');
+    if (!hero.dataset.moved) { hero.style.left = logoRect.x + 'px'; hero.style.top = logoRect.y + 'px'; }
+    var cell = Math.max(2, BSTEP * wd / ((logoImg && logoImg.naturalWidth) || 800));
+    BYTES.forEach(function(p) { p.sx = Math.floor(p.rx * W / cell) * cell; p.sy = Math.floor(p.ry * H / cell) * cell; });
+  }
+
+  function drawBytes(ti) {
+    var c = bctx; c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, W, H);
+    var cell = Math.max(2, BSTEP * logoRect.w / ((logoImg && logoImg.naturalWidth) || 800));
+    var fade = clamp((ti - 2.5) / .5);                 // the bytes hand over to the crisp logo
+    var dk = clamp(ti / 2.3), p, i;
+    if (dk < 1) for (i = 0; i < DECOY.length; i++) {   // stray bytes drifting toward the centre, then gone
+      p = DECOY[i];
+      var x = p.rx * W + (W / 2 - p.rx * W) * .7 * dk * dk, y = p.ry * H + (H / 2 - p.ry * H) * .7 * dk * dk;
+      c.globalAlpha = (1 - dk) * (.12 + .22 * Math.abs(Math.sin(ti * 3 + p.ph))) * clamp(ti / .4);
+      c.fillStyle = p.col; c.fillRect(Math.round(x / cell) * cell, Math.round(y / cell) * cell, cell * .8, cell * .8);
+    }
+    if (fade >= 1) { c.globalAlpha = 1; return; }
+    var sz = cell * .86;
+    for (i = 0; i < BYTES.length; i++) {
+      p = BYTES[i];
+      var q = clamp((ti - p.dl) / 1.15), e = easeIO(q);
+      var tx = logoRect.x + p.nx * logoRect.w, ty = logoRect.y + p.ny * logoRect.h;
+      var dx = tx - p.sx, dy = ty - p.sy, L = Math.hypot(dx, dy) || 1, sw = Math.sin(Math.PI * e) * p.cu;
+      var px = p.sx + dx * e - dy / L * sw, py = p.sy + dy * e + dx / L * sw, s = sz * (1 + .7 * Math.sin(Math.PI * e));
+      c.globalAlpha = clamp((ti - .05 - p.rx * .5) / .35) * (1 - fade) * (.55 + .45 * q);
+      c.fillStyle = p.col; c.fillRect(px - s / 2, py - s / 2, s, s);
+    }
+    c.globalAlpha = 1;
+  }
+
+  // ---- exit: the globe bursts into bytes that fly into the real dashboard's cards ----
+  var SKY = [143, 211, 255], AZ = [62, 134, 255], DEEP = [26, 63, 160];
+  function mix(a, b, t) { return 'rgb(' + a.map(function(x, k) { return Math.round(x + (b[k] - x) * t); }).join(',') + ')'; }
+
+  // Where the bytes land: the visible cards of the real page (measured now, so it fits any screen and tab)
+  function collectTargets() {
+    var T = [], vh = innerHeight, vw = innerWidth;
+    document.querySelectorAll('.kpi, .card, .bslib-sidebar-layout > .sidebar').forEach(function(el) {
+      var r = el.getBoundingClientRect();
+      if (r.width < 40 || r.height < 24 || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) return;
+      if (el.closest && el.closest('#bb-splash')) return;
+      var x = Math.max(0, r.left), y = Math.max(0, r.top), w = Math.min(vw, r.right) - x, h = Math.min(vh, r.bottom) - y;
+      if (w > 2 && h > 2) T.push({ x: x, y: y, w: w, h: h, wt: w * h });
+    });
+    if (!T.length) T.push({ x: vw * .2, y: vh * .2, w: vw * .6, h: vh * .5, wt: 1 });
+    var s = 0; T.forEach(function(t) { s += t.wt; t.cum = s; });
+    return T;
+  }
+
+  function startBurst(ct, st, cp, sp, X, Y, R) {
+    fxStarted = true; fxOn = true; FX = [];
+    var T = collectTargets(), tot = T[T.length - 1].cum;
+    function mk(sx, sy, c0, a) {
+      var r = Math.random() * tot, g = T[0];
+      for (var k = 0; k < T.length; k++) { g = T[k]; if (r <= g.cum) break; }
+      var tx = g.x + Math.random() * g.w, ty = g.y + Math.random() * g.h, u = Math.random();
+      FX.push({ sx: sx, sy: sy, tx: tx, ty: ty, c0: c0, c1: u < .5 ? mix(SKY, AZ, u * 2) : mix(AZ, DEEP, (u - .5) * 2), a: a * .7,
+        s: 3 + Math.random() * 2, cu: (Math.random() - .5) * 160, dl: Math.random() * .45 + Math.hypot(tx - sx, ty - sy) * .00035 });
+    }
+    for (var i = 0; i < NL; i++) {                     // every visible land dot becomes a byte
+      var x1 = lx[i] * ct - lz[i] * st, z1 = lx[i] * st + lz[i] * ct, y2 = ly[i] * cp - z1 * sp, z2 = ly[i] * sp + z1 * cp;
+      if (z2 <= .05) continue;
+      var sx = (X + R * x1) / dpr, sy = (Y - R * y2) / dpr;
+      if (sx < -10 || sx > W + 10 || sy < -10 || sy > H + 10) continue;
+      mk(sx, sy, LUT[Math.floor(z2 * 15)], 1);
+    }
+    for (var j = 0; j < 1100; j++) mk(Math.random() * W, Math.random() * H, 'rgb(143,211,255)', .8);   // the rest of the screen dissolves too
+  }
+
+  function drawFx(te) {
+    var c = fxx; c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, W, H);
+    var tf = te - TB, out = clamp((te - 2.65) / .5);
+    if (out >= 1) return;
+    for (var i = 0; i < FX.length; i++) {
+      var p = FX[i], q = clamp((tf - p.dl) / 1.0), e = easeIO(q);
+      var dx = p.tx - p.sx, dy = p.ty - p.sy, L = Math.hypot(dx, dy) || 1, sw = Math.sin(Math.PI * e) * p.cu;
+      var x = p.sx + dx * e - dy / L * sw, y = p.sy + dy * e + dx / L * sw, s = p.s * (1 + .6 * Math.sin(Math.PI * e));
+      c.globalAlpha = (1 - out) * p.a * (q < 1 ? .85 : 1);
+      c.fillStyle = q < .6 ? p.c0 : p.c1;              // flying bytes are pale; they take a blue as they land
+      c.fillRect(x - s / 2, y - s / 2, s, s);
+    }
+    c.globalAlpha = 1;
+  }
+
+  function frame(now) {
+    raf = requestAnimationFrame(frame);
+    if (introActive) {
+      var ti = (now - tI0) / 1000 * speed;
+      drawBytes(ti);
+      hero.style.opacity = String(clamp((ti - 2.55) / .45));
+    }
+    if (mainStarted) drawGlobe(now);
+    else { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height); }
+    if (fxOn) drawFx((now - exitAt) / 1000 * speed);
+  }
+
+  // ---- timeline ----
+  function startMain() {                               // headline, globe, stats: everything after the logo moment
+    splash.classList.add('bbs-go'); t0 = performance.now(); mainStarted = true;
+    splash.querySelectorAll('[data-count]').forEach(function(el, i) { count(el, el.getAttribute('data-count'), (1800 + i * 120) / speed, 1500 / speed); });
+    if (RM) later(requestEnter, 2200);                 // reduced motion: no loader to wait for, so continue after a moment
+  }
+
+  function moveLogo() {                                // the big logo glides into the top-left slot
+    var tr = brandImg.getBoundingClientRect(), hr = hero.getBoundingClientRect();
+    hero.dataset.moved = '1';
+    hero.style.transition = 'transform ' + (.95 / speed) + 's cubic-bezier(.65,0,.25,1)';
+    hero.style.transform = 'translate(' + (tr.left - hr.left) + 'px,' + (tr.top - hr.top) + 'px) scale(' + (tr.width / hr.width) + ')';
+  }
+
+  function play() {
+    runId++; clearTimers(); state = 'intro';
+    layout();
+    raf = requestAnimationFrame(frame);
+    splash.classList.add('bbs-started');
+    var id = runId;
+    function begin() {
+      if (id !== runId) return;
+      if (RM || !BYTES.length) { hero.hidden = true; splash.classList.add('bbs-landed'); startMain(); return; }   // no motion, or no pixel access
+      layoutIntro(); tI0 = performance.now(); introActive = true;
+      later(function() { hero.classList.add('bbs-shine'); }, 2800 / speed);
+      later(moveLogo, 3500 / speed);
+      later(startMain, 3650 / speed);
+      later(function() { hero.hidden = true; splash.classList.add('bbs-landed'); introActive = false; bctx.clearRect(0, 0, W, H); }, 4550 / speed);
+    }
+    if (logoReady) begin(); else waiting = begin;
+  }
+
+  // The dashboard behind the splash: numbered so the cards rise one after another
+  function revealApp() {
+    var i = 0;
+    document.querySelectorAll('.kpi, .card').forEach(function(el) { var r = el.getBoundingClientRect(); if (r.height > 10 && r.top < innerHeight) el.style.setProperty('--bbs-i', i++); });
+    root.classList.add('bb-rise');
+  }
+
+  function finish() {
+    if (finished) return; finished = true; clearTimers(); state = 'done';
+    cancelAnimationFrame(raf); fxOn = false;
+    root.classList.remove('bb-splash-on', 'bb-reveal', 'bb-rise');
+    document.querySelectorAll('.kpi, .card').forEach(function(el) { el.style.removeProperty('--bbs-i'); });
+    if (splash && splash.parentNode) splash.parentNode.removeChild(splash);
+    if (fxc && fxc.parentNode) fxc.parentNode.removeChild(fxc);
+    try { window.dispatchEvent(new Event('resize')); } catch (e) {}   // maps and tables re-measure now that the page is visible again
+  }
+
+  // Enter: fly to a market (1.1 s), burst into bytes, bytes build the dashboard (about 3.2 s in all).
+  // Pressing it before the globe is up, or with reduced motion, just crossfades.
+  function enter(forceQuick) {
+    if (state !== 'intro') return;
+    var quick = !!forceQuick || RM || !mainStarted || (performance.now() - t0) / 1000 * speed < 2.2;
+    exitQuick = quick; state = 'exit'; exitAt = performance.now(); clearTimers();
+    fxStarted = false; fxOn = false; camFrom = null; FX = [];
+    hero.hidden = true; introActive = false; bctx.clearRect(0, 0, W, H);
+    splash.classList.add('bbs-exit');
+    if (quick) {
+      root.classList.add('bb-reveal'); splash.classList.add('bbs-fade');
+      later(revealApp, 150); later(finish, 1000);
+      return;
+    }
+    later(function() { root.classList.add('bb-reveal'); splash.classList.add('bbs-fade'); }, TB * 1000 / speed);
+    later(revealApp, 1500 / speed);
+    later(finish, 3300 / speed);
+  }
+
+  // Esc during the exit: jump straight to the dashboard
+  function skipExit() {
+    if (state !== 'exit') return;
+    clearTimers(); root.classList.add('bb-reveal'); finish();
+  }
+
+  // Ask to go in. Waits for the sign-in to finish and the app to be ready; if that never happens
+  // (a failed sign-in, say) the splash steps aside so the sign-in message underneath can be read.
+  var want = false, wantQuick = false, askedAt = 0;
+  function requestEnter(quick) {
+    if (state === 'exit' || state === 'done') return;
+    if (quick) wantQuick = true;
+    if (want) return;
+    want = true; askedAt = performance.now();
+    (function poll() {
+      if (state === 'exit' || state === 'done' || finished) return;
+      var waited = performance.now() - askedAt;
+      if (appReady() || waited > 6000 && coverGone()) { enter(wantQuick); }
+      else if (waited > 9000) { state = 'exit'; exitQuick = true; root.classList.add('bb-reveal'); finish(); }
+      else setTimeout(poll, 120);
     })();
   }
-  function finish(fast) {
-    if (finished) return; finished = true;
-    if (!el) { root.classList.remove('bb-splash-on'); return; }
-    el.classList.add(fast ? 'bbs-out-fast' : 'bbs-out');
-    setTimeout(function() {
-      root.classList.remove('bb-splash-on');
-      if (el && el.parentNode) el.parentNode.removeChild(el);
-    }, fast ? 280 : 750);
-  }
-  function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
-  function outCubic(t) { return 1 - Math.pow(1 - t, 3); }
-  function outQuart(t) { return 1 - Math.pow(1 - t, 4); }
-  function outBack(t) { var c1 = 1.5, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); }
-  function prog(t, start, dur) { return clamp((t - start) / dur, 0, 1); }
 
+  // ---- build ----
   function build() {
-    el = document.createElement('div');
-    el.id = 'bb-splash'; el.setAttribute('aria-hidden', 'true');
-    el.innerHTML =
-      '<div class="bbs-glow"></div>' +
-      '<div class="bbs-stage"><canvas class="bbs-cv"></canvas><div class="bbs-hello"></div><div class="bbs-tag">Data Center Capacity</div></div>' +
-      '<div class="bbs-skip">Click to skip</div>';
-    document.body.insertBefore(el, document.body.firstChild);
-    el.addEventListener('click', function() { finish(true); });
-    document.addEventListener('keydown', function() { finish(true); }, { once: true });
-    var img = new Image(), tries = ['logo-header.png', 'logo.png'], ti = 0;
-    img.onerror = function() { ti++; if (ti < tries.length) img.src = tries[ti]; else finish(true); };
-    img.onload = function() { if (img.naturalWidth) { try { start(img); } catch (e) { finish(true); } } };
-    img.src = tries[0];
-  }
+    splash = document.createElement('div');
+    splash.id = 'bb-splash'; splash.setAttribute('role', 'presentation');
+    splash.innerHTML = MARKUP;
+    document.body.insertBefore(splash, document.body.firstChild);
+    fxc = document.createElement('canvas'); fxc.id = 'bb-fx'; fxc.setAttribute('aria-hidden', 'true'); document.body.appendChild(fxc);
+    cv = qs('#bbs-globe', splash); ctx = cv.getContext('2d'); bcv = qs('#bbs-bytes', splash); bctx = bcv.getContext('2d'); fxx = fxc.getContext('2d');
+    hero = qs('#bbs-hero', splash); brandImg = qs('#bbs-brandimg', splash); copy = qs('#bbs-copy', splash);
+    buildWorld(); applyUser();
 
-  // Cut the logo into pieces by finding empty pixel columns
-  function slice(data, w, h) {
-    var occ = new Uint8Array(w), x, y;
-    for (x = 0; x < w; x++) for (y = 0; y < h; y++) if (data[(y * w + x) * 4 + 3] > 40) { occ[x] = 1; break; }
-    var runs = [], x0 = -1;
-    for (x = 0; x <= w; x++) {
-      if (x < w && occ[x]) { if (x0 < 0) x0 = x; }
-      else if (x0 >= 0) { runs.push({ x0: x0, x1: x - 1 }); x0 = -1; }
-    }
-    // icon / wordmark boundary = widest gap within the left 45% of the logo
-    var best = -1, gap = 0;
-    for (var i = 0; i + 1 < runs.length; i++) {
-      if (runs[i + 1].x0 > w * 0.45) break;
-      var g = runs[i + 1].x0 - runs[i].x1;
-      if (g > gap) { gap = g; best = i; }
-    }
-    runs.forEach(function(r, i) {
-      r.icon = best >= 0 && i <= best;
-      var top = h, bot = 0, R = 0, G = 0, B = 0, n = 0;
-      for (var xx = r.x0; xx <= r.x1; xx++) for (var yy = 0; yy < h; yy++) {
-        var p = (yy * w + xx) * 4;
-        if (data[p + 3] > 40) {
-          if (yy < top) top = yy; if (yy > bot) bot = yy;
-          if (n % 7 === 0) { R += data[p]; G += data[p + 1]; B += data[p + 2]; }
-          n++;
-        }
-      }
-      var m = Math.max(1, Math.ceil(n / 7));
-      r.top = top; r.bot = bot; r.col = [Math.round(R / m), Math.round(G / m), Math.round(B / m)];
+    // headline letters
+    splash.querySelectorAll('.bbs-ttl .bbs-ln').forEach(function(el) {
+      el.style.setProperty('--b', el.getAttribute('data-b'));
+      el.getAttribute('data-t').split('').forEach(function(c, i) {
+        var s = document.createElement('span');
+        if (c === ' ') s.className = 'bbs-sp'; else { s.className = 'bbs-ch'; s.textContent = c; }
+        s.style.setProperty('--i', i); el.appendChild(s);
+      });
     });
-    return runs;
-  }
 
-  function start(img) {
-    var W = Math.min(580, Math.round(window.innerWidth * 0.66)), H = Math.round(W * img.naturalHeight / img.naturalWidth);
-    var PX = 36, PY = 70, DPR = Math.min(window.devicePixelRatio || 1, 2);
-    var stage = el.querySelector('.bbs-stage'), cv = el.querySelector('.bbs-cv'), ctx = cv.getContext('2d');
-    stage.style.width = (W + PX * 2) + 'px';
-    cv.width = Math.round((W + PX * 2) * DPR); cv.height = Math.round((H + PY * 2) * DPR);
-    cv.style.width = (W + PX * 2) + 'px'; cv.style.height = (H + PY * 2) + 'px';
-    el.querySelector('.bbs-hello').style.marginTop = (14 - PY) + 'px';
-    var lw = Math.round(W * DPR), lh = Math.round(H * DPR), ox = Math.round(PX * DPR), oy = Math.round(PY * DPR);
-    var off = document.createElement('canvas'); off.width = lw; off.height = lh;
-    var octx = off.getContext('2d', { willReadFrequently: true });
-    octx.drawImage(img, 0, 0, lw, lh);
-    var data = octx.getImageData(0, 0, lw, lh).data;
-    var segs = slice(data, lw, lh), nIcon = 0, nWord = 0;
-    segs.forEach(function(s) { if (s.icon) s.k = nIcon++; else s.k = nWord++; });
-    el.classList.add('bbs-ready');
-
-    if (reduce) {
-      ctx.drawImage(off, ox, oy); el.classList.add('bbs-show', 'bbs-reduce'); showOn = true; t0 = performance.now(); revealHello();
-      scheduleFinish(1000); return;
-    }
-
-    // timeline (ms)
-    segs.forEach(function(s) {
-      if (s.icon) { s.t0 = 140 + s.k * 85; s.dur = 800; }
-      else { s.t0 = 620 + s.k * 58; s.dur = 650; }
+    // controls
+    qs('#bbs-skip', splash).addEventListener('click', function() { if (state === 'exit') skipExit(); else requestEnter(true); });
+    qs('#bbs-enter', splash).addEventListener('click', function() { requestEnter(false); });
+    qs('.bbs-prog', splash).addEventListener('animationend', function() { if (!RM) requestEnter(false); });   // loader full: go in
+    document.addEventListener('keydown', function(ev) { if (ev.key === 'Escape') { if (state === 'exit') skipExit(); else requestEnter(true); } });
+    cv.addEventListener('pointerdown', function(ev) { if (state !== 'intro' || !mainStarted) return; dragging = true; lastX = ev.clientX; lastY = ev.clientY; try { cv.setPointerCapture(ev.pointerId); } catch (e) {} });
+    cv.addEventListener('pointermove', function(ev) {
+      if (!dragging) return;
+      dragLon -= (ev.clientX - lastX) * .35; dragLat = clamp(dragLat + (ev.clientY - lastY) * .25, -40, 40); lastX = ev.clientX; lastY = ev.clientY;
     });
-    var doneAll = 0; segs.forEach(function(s) { doneAll = Math.max(doneAll, s.t0 + s.dur); });
-    var SWEEP = doneAll - 150, WAVE = doneAll + 250, END = doneAll + 1700;
-    var bits = [], shown = false; t0 = performance.now();
-    el.classList.add('bbs-go');
+    ['pointerup', 'pointercancel'].forEach(function(n) { cv.addEventListener(n, function() { dragging = false; }); });
+    var rz; window.addEventListener('resize', function() { if (!splash || finished) return; clearTimeout(rz); rz = setTimeout(layout, 120); });
 
-    (function frame(now) {
-      if (finished) return;
-      var t = now - t0, i, s;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, cv.width, cv.height);
-      ctx.globalCompositeOperation = 'source-over';
-      for (i = 0; i < segs.length; i++) {
-        s = segs[i];
-        var sw = s.x1 - s.x0 + 1, sh = lh, p = prog(t, s.t0, s.dur);
-        if (p <= 0) continue;
-        if (s.icon) {
-          // bar charges up from the floor, glowing while it fills, then gives one wave
-          var fill = outCubic(p), hh = Math.max(1, Math.round((s.bot - s.top + 1) * fill));
-          var wv = prog(t, WAVE + s.k * 75, 520), lift = Math.sin(wv * Math.PI) * 0.09 * (s.bot - s.top + 1);
-          ctx.save();
-          ctx.shadowColor = 'rgba(' + s.col[0] + ',' + s.col[1] + ',' + s.col[2] + ',0.9)';
-          ctx.shadowBlur = (p < 1 ? 26 : 8 + 14 * Math.sin(wv * Math.PI)) * DPR;
-          ctx.drawImage(off, s.x0, s.bot + 1 - hh, sw, hh, ox + s.x0, oy + s.bot + 1 - hh - lift, sw, hh + lift * 0.0);
-          ctx.restore();
-          if (p >= 1 && !s.burst) {
-            s.burst = true;
-            for (var b = 0; b < 8; b++) bits.push({ x: ox + s.x0 + Math.random() * sw, y: oy + s.top, vx: (Math.random() - 0.5) * 30 * DPR,
-              vy: -(40 + Math.random() * 90) * DPR, born: t, life: 650 + Math.random() * 500, sz: (2 + Math.random() * 2.2) * DPR, col: s.col });
-          }
-        } else {
-          // letter rises into place
-          var a = outQuart(p), dy = (1 - outBack(p)) * -lh * 0.28 * -1, sc = 0.9 + 0.1 * outCubic(p);
-          ctx.save(); ctx.globalAlpha = clamp(p * 1.6, 0, 1);
-          var cx = ox + (s.x0 + s.x1) / 2, cy = oy + lh * 0.7;
-          ctx.translate(cx, cy + (1 - a) * lh * 0.3); ctx.scale(sc, sc); ctx.translate(-cx, -cy);
-          ctx.drawImage(off, s.x0, 0, sw, sh, ox + s.x0, oy, sw, sh);
-          ctx.restore();
-        }
-      }
-      // bits released by the bars
-      for (i = bits.length - 1; i >= 0; i--) {
-        var q = bits[i], age = t - q.born;
-        if (age > q.life) { bits.splice(i, 1); continue; }
-        var u = age / q.life, px = q.x + q.vx * age / 1000, py = q.y + q.vy * age / 1000 * (1 - 0.35 * u);
-        ctx.fillStyle = 'rgba(' + q.col[0] + ',' + q.col[1] + ',' + q.col[2] + ',' + (0.9 * (1 - u)).toFixed(3) + ')';
-        ctx.fillRect(px, py, q.sz, q.sz);
-      }
-      // light sweep, only over logo pixels
-      var sp = prog(t, SWEEP, 950);
-      if (sp > 0 && sp < 1) {
-        var gx = ox + (-0.25 + 1.5 * outCubic(sp)) * lw, gr = ctx.createLinearGradient(gx - lw * 0.14, 0, gx + lw * 0.14, 0);
-        gr.addColorStop(0, 'rgba(255,255,255,0)'); gr.addColorStop(0.5, 'rgba(255,255,255,0.65)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
-        ctx.globalCompositeOperation = 'source-atop'; ctx.fillStyle = gr; ctx.fillRect(0, 0, cv.width, cv.height);
-        ctx.globalCompositeOperation = 'source-over';
-      }
-      if (!shown && t > doneAll - 250) { shown = true; showOn = true; el.classList.add('bbs-show'); revealHello(); }
-      requestAnimationFrame(frame);
-    })(t0);
-    scheduleFinish(END);
+    // the logo: our own trimmed copy first, the header logo as a fallback
+    logoImg = new Image();
+    var tries = ['bb-intro-logo.png', 'logo-header.png', 'logo.png'], ti = 0;
+    function done() { logoReady = true; if (waiting) { var f = waiting; waiting = null; f(); } }
+    logoImg.onload = function() {
+      logoSrc = logoImg.src;
+      qs('img', hero).src = logoSrc; brandImg.src = logoSrc;
+      var m = 'url("' + logoSrc + '")';
+      var sh = qs('.bbs-sheen', hero); sh.style.webkitMaskImage = m; sh.style.maskImage = m;
+      hero.style.aspectRatio = logoImg.naturalWidth + ' / ' + logoImg.naturalHeight;
+      try { buildBytes(); } catch (e) { BYTES = []; }
+      done();
+    };
+    logoImg.onerror = function() { ti++; if (ti < tries.length) logoImg.src = tries[ti]; else { BYTES = []; done(); } };
+    logoImg.src = tries[0];
+
+    play();
   }
 
-  // safety: never leave the cover up if something goes wrong
-  setTimeout(function() { finish(true); }, gated ? 16000 : 9000);
+  // Safety net: never leave the page covered if something goes wrong
+  setTimeout(function() { if (!finished && splash) { state = 'exit'; root.classList.add('bb-reveal'); finish(); } }, gated ? 60000 : 40000);
+
   var built = false, mo = null;
-  function go() { if (built || !document.body) return; built = true; if (mo) mo.disconnect(); build(); }
-  if (document.body) { go(); }
+  function go() { if (built || !document.body) return; built = true; if (mo) mo.disconnect(); try { build(); } catch (e) { root.classList.remove('bb-splash-on'); if (window.console) console.error('Launch animation failed:', e); } }
+  if (document.body) go();
   else {
     if (window.MutationObserver) { mo = new MutationObserver(go); mo.observe(root, { childList: true }); }
     document.addEventListener('DOMContentLoaded', go);
@@ -6802,7 +7346,8 @@ ui <- page_sidebar(
         tags$a(class = "pill", href = SHAREPOINT_URL, target = "_blank", rel = "noopener",
                icon("file-excel"), "Master workbook")
       },
-      uiOutput("hdr_flags", inline = TRUE)
+      uiOutput("hdr_flags", inline = TRUE),
+      uiOutput("hdr_user", inline = TRUE)       # who is signed in (blank when testing locally without sign-in)
     )
   ),
   
@@ -7458,10 +8003,19 @@ bb_first_name <- function(claims) {
   first
 }
 
+# Full display name for the header chip and the launch animation's avatar ("First Last"; "Last, First" is flipped)
+bb_display_name <- function(claims) {
+  nm <- if (is.null(claims)) "" else trimws(as.character(claims[["name"]] %||% "")[1])
+  if (is.na(nm) || !nzchar(nm) || grepl("@", nm, fixed = TRUE)) return("")
+  if (grepl(",", nm, fixed = TRUE)) nm <- trimws(paste(trimws(sub("^[^,]*,", "", nm)), trimws(sub(",.*$", "", nm))))
+  nm
+}
+
 main_server <- function(input, output, session) {
 
   # Greeting on the launch animation (shown only if the animation is still playing)
-  session$sendCustomMessage("bbWelcome", list(name = bb_first_name(session$userData$user)))
+  session$sendCustomMessage("bbWelcome", list(name = bb_first_name(session$userData$user),
+                                              full = bb_display_name(session$userData$user)))
 
   # Published site: pick up SharePoint edits made since the last visitor
   if (sp_sync()) {
@@ -7547,6 +8101,20 @@ main_server <- function(input, output, session) {
     raw_pipeline() %>% filter(!is.na(Quarter_Date), Quarter_Date >= today_q())
   })
   
+  # Headline numbers for the launch animation (sent once; it counts up to them). Same meaning as the
+  # dashboard: every sheet row is a site, and MW upcoming = quarters that have not slipped into the past.
+  # Wrapped so a problem here can never stop the app from starting.
+  isolate(tryCatch({
+    cur  <- raw_data()
+    mkts <- dplyr::coalesce(cur$Market, cur$City_clean)
+    session$sendCustomMessage("bbStats", list(
+      sites     = nrow(cur),
+      operators = dplyr::n_distinct(cur$Operator, na.rm = TRUE),
+      markets   = dplyr::n_distinct(mkts, na.rm = TRUE),
+      mw        = round(sum(pipeline_active()$MW_available, na.rm = TRUE))
+    ))
+  }, error = function(e) message("Launch animation numbers unavailable: ", conditionMessage(e))))
+  
   # What the Upcoming Capacity tab works from (past quarters are opt-in)
   pipeline_base <- reactive({
     df <- if (isTRUE(input$pipeline_include_past)) raw_pipeline() else pipeline_active()
@@ -7611,6 +8179,16 @@ main_server <- function(input, output, session) {
       class = "pill pill-warn",
       title = "Some capacity values in DC.xlsx could not be read cleanly. Click to review."
     )
+  })
+  
+  # Name of the person signed in (Microsoft account), shown at the right of the header
+  output$hdr_user <- renderUI({
+    nm <- bb_display_name(session$userData$user)
+    if (!nzchar(nm)) return(NULL)
+    parts <- strsplit(nm, "\\s+")[[1]]
+    ini <- toupper(paste(substr(parts[seq_len(min(2, length(parts)))], 1, 1), collapse = ""))
+    div(class = "pill bb-user", title = paste("Signed in as", nm),
+        span(class = "bb-av", ini), span(class = "bb-un", nm))
   })
   
   observeEvent(input$go_quality, {
